@@ -97,7 +97,8 @@ fn scenario(r: &mut Rig) {
     }
     r.sim.press_remote_stop(Some(1_000));
     assert_eq!(run_tracked(r, 1_000_000), Some(BendResult::Stopped));
-    // Lost edge while moving.
+    // Lost edge while moving (a start is refused while STOP is held).
+    r.sim.release_remote_stop();
     r.h.send(Cmd::Start).expect("send");
     for _ in 0..200 {
         TRACK.with(|t| t.set(true));
