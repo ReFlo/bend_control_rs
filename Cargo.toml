@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/bend-core",
+    "crates/bend-proto",
+]
+# The STM32 firmware is built for thumbv7m-none-eabi with its own profile.
+exclude = ["firmware/stm32f103"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/ReFlo/bend_control_rs"
+rust-version = "1.95"
+
+[workspace.dependencies]
+bend-core = { path = "crates/bend-core", default-features = false }
+bend-proto = { path = "crates/bend-proto", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive"] }
+postcard = { version = "1", default-features = false }
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+float_cmp = "allow"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,22 @@
+[package]
+name = "bend-core"
+description = "Hardware-independent, no_std control core of the bend control (units, keypad, settings, quadrature decoding, bend sequencer)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["std"]
+std = []
+serde = ["dep:serde"]
+
+[dependencies]
+serde = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true

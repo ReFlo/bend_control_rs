@@ -1,0 +1,23 @@
+[package]
+name = "bend-proto"
+description = "Serial protocol between the Raspberry Pi HMI and the STM32 co-processor (postcard + CRC-16 + COBS framing)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["std"]
+std = ["bend-core/std"]
+
+[dependencies]
+bend-core = { workspace = true, features = ["serde"] }
+serde = { workspace = true }
+postcard = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }
+
+[lints]
+workspace = true
