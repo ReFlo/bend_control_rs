@@ -1,0 +1,19 @@
+[package]
+name = "bend-link"
+description = "Host side of variant B: serial link from the Raspberry Pi to the STM32F103 co-processor, as a bend-api Machine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bend-api = { workspace = true }
+bend-proto = { workspace = true, features = ["std"] }
+serialport = { workspace = true }
+
+[dev-dependencies]
+bend-core = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

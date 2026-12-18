@@ -7,6 +7,7 @@ members = [
     "crates/bend-mcu",
     "crates/bend-config",
     "crates/bend-ctl",
+    "crates/bend-link",
 ]
 # The STM32 firmware is built for thumbv7m-none-eabi with its own profile.
 exclude = ["firmware/stm32f103"]
@@ -24,10 +25,13 @@ bend-proto = { path = "crates/bend-proto", default-features = false }
 bend-api = { path = "crates/bend-api" }
 bend-config = { path = "crates/bend-config" }
 bend-ctl = { path = "crates/bend-ctl" }
+bend-link = { path = "crates/bend-link" }
 rtrb = "0.4.1"
 serde = { version = "1", default-features = false, features = ["derive"] }
 postcard = { version = "1", default-features = false }
 proptest = "1"
+# libudev is only needed for port enumeration, not for opening a port.
+serialport = { version = "4.10.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

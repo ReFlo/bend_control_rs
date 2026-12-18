@@ -1,0 +1,35 @@
+//! Host side of variant B: the Raspberry Pi talks to the STM32F103
+//! co-processor over a serial link ([`bend_proto`]) and presents it to the
+//! HMI as a [`bend_api::Machine`] ([`McuLink`]).
+//!
+//! ```text
+//!  HMI ──send(Cmd)──▶ link thread ──HostMsg──▶ ┐
+//!                     (handshake, heartbeat,   │ serial port / pipe
+//!                      reconnect, status       │  (Connector)
+//!                      timeout)                │
+//!  HMI ◀─snapshot()── reader thread ◀─McuMsg── ┘
+//!      ◀─try_event()─
+//! ```
+//!
+//! Session per connection: `Hello` (version check) → `SetParams` →
+//! `SetTarget` (if one is set) → heartbeat every
+//! [`bend_proto::HEARTBEAT_PERIOD_MS`]. Without a status frame for
+//! [`LinkConfig::status_timeout`] the link is reported down
+//! ([`bend_api::MachineEvent::LinkDown`], `link_ok = false`) and rebuilt
+//! with back-off. The MCU itself switches the relays off when the
+//! heartbeat is missing, so a dead host never leaves the machine moving.
+//!
+//! The control path runs on the MCU; this crate is supervision and
+//! display only and may allocate.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+mod link;
+mod map;
+pub mod mem;
+pub mod transport;
+
+pub use link::{LinkConfig, LinkStats, MAX_EVENTS, McuLink};
+pub use map::{apply_status, host_msg, link_params};
+pub use transport::{Connection, Connector, SERIAL_READ_TIMEOUT, SerialConnector};
