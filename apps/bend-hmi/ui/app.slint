@@ -1,0 +1,853 @@
+// Operator interface of the bend control.
+//
+// Layout and images follow the Python version (gui.py, 1280x800, white
+// background, 64 px Roboto). This file only binds properties and forwards
+// callbacks: every decision is made in Rust (src/ui_model.rs).
+
+// Button showing one of the PNG images of the Python version.
+component ImageButton inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <bool> selected: false;
+    // Margin around the image (the stop buttons are 80 px images on 100 px
+    // buttons whose background shows the selection).
+    in property <length> inset: 0px;
+    callback clicked();
+
+    background: root.selected ? #ff0000 : #ffffff;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+
+    Image {
+        x: root.inset;
+        y: root.inset;
+        width: root.width - 2 * root.inset;
+        height: root.height - 2 * root.inset;
+        source: root.icon;
+        image-fit: contain;
+        opacity: root.enabled ? (touch.pressed ? 0.6 : 1.0) : 0.35;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// Plain button with a text (field selection, diagnosis, simulator).
+component TextButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <bool> active: false;
+    in property <length> text-size: 22px;
+    in property <color> base: #c4c4c4;
+    in property <color> active-color: #bebebe;
+    in property <TextHorizontalAlignment> align: center;
+    callback clicked();
+
+    background: root.active ? root.active-color : (touch.pressed ? root.base.darker(0.2) : root.base);
+    border-radius: 4px;
+    opacity: root.enabled ? 1.0 : 0.4;
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-action-default => {
+        if (root.enabled) {
+            root.clicked();
+        }
+    }
+
+    Text {
+        x: 10px;
+        y: 0px;
+        width: root.width - 20px;
+        height: root.height;
+        text: root.text;
+        font-size: root.text-size;
+        color: #000000;
+        horizontal-alignment: root.align;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// Grey value field of the main page.
+component ValueBox inherits Rectangle {
+    in property <string> text;
+    in property <string> label;
+    background: #c4c4c4;
+    accessible-role: text;
+    accessible-label: root.label;
+    accessible-value: root.text;
+
+    Text {
+        width: root.width;
+        height: root.height;
+        text: root.text;
+        font-size: 64px;
+        color: #000000;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Biegesteuerung";
+    width: root.sim-visible ? 1600px : 1280px;
+    height: 800px;
+    background: #ffffff;
+    default-font-family: "Roboto";
+
+    // ---- main page --------------------------------------------------
+    in property <string> soll-text: "0°";
+    in property <string> ist-text: "0.0°";
+    in property <string> anschlag-text: "0.0";
+    in property <bool> edit-angle: true;
+    in property <bool> enter-enabled: false;
+    in property <bool> start-enabled: false;
+    in property <bool> stop-enabled: false;
+    in property <int> selected-stop: 1;
+    // 0 = none, 1 = info, 2 = warning, 3 = error
+    in property <int> banner-kind: 0;
+    in property <string> banner-text;
+    in property <bool> banner-ack: false;
+    in property <string> status-text;
+    in property <bool> status-ok: false;
+    // 0 = main page, 1 = settings page
+    in property <int> page: 0;
+    in property <bool> init-visible: false;
+    in property <string> init-text;
+    in property <string> diag-text;
+    // ---- simulator panel --------------------------------------------
+    in property <bool> sim-visible: false;
+    in property <string> sim-status;
+    in property <string> sim-speed;
+    in property <bool> sim-stuck: false;
+    in property <bool> sim-jammed: false;
+    in property <bool> sim-reversed: false;
+
+    callback key(string);
+    callback select-edit(bool);
+    callback select-stop(int);
+    callback start();
+    callback stop();
+    callback acknowledge();
+    callback dismiss-banner();
+    callback zero-angle();
+    callback zero-length();
+    callback settings-done();
+    callback init-confirm();
+    callback sim-action(int);
+
+    // ================= main page =====================================
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 1280px;
+        height: 800px;
+        background: #ffffff;
+        visible: root.page == 0 && !root.init-visible;
+
+        TextButton {
+            x: 109px;
+            y: 75px;
+            width: 300px;
+            height: 100px;
+            text: "Soll:";
+            text-size: 64px;
+            align: left;
+            base: #ffffff;
+            active: root.edit-angle;
+            clicked => {
+                root.select-edit(true);
+            }
+        }
+
+        ValueBox {
+            x: 451px;
+            y: 75px;
+            width: 300px;
+            height: 100px;
+            label: "Sollwinkel";
+            text: root.soll-text;
+        }
+
+        Text {
+            x: 114px;
+            y: 215px;
+            width: 300px;
+            height: 100px;
+            text: "Ist:";
+            font-size: 64px;
+            color: #000000;
+            vertical-alignment: center;
+        }
+
+        ValueBox {
+            x: 451px;
+            y: 215px;
+            width: 300px;
+            height: 100px;
+            label: "Istwinkel";
+            text: root.ist-text;
+        }
+
+        TextButton {
+            x: 114px;
+            y: 355px;
+            width: 300px;
+            height: 100px;
+            text: "Anschlag:";
+            text-size: 64px;
+            align: left;
+            base: #ffffff;
+            active: !root.edit-angle;
+            clicked => {
+                root.select-edit(false);
+            }
+        }
+
+        ValueBox {
+            x: 451px;
+            y: 355px;
+            width: 300px;
+            height: 100px;
+            label: "Anschlagposition";
+            text: root.anschlag-text;
+        }
+
+        // Stop buttons: gui.py button_6..button_3 = stop 1..4.
+        ImageButton {
+            x: 114px;
+            y: 495px;
+            width: 100px;
+            height: 100px;
+            inset: 10px;
+            label: "Anschlag 1";
+            icon: @image-url("assets/button_6.png");
+            selected: root.selected-stop == 1;
+            clicked => {
+                root.select-stop(1);
+            }
+        }
+
+        ImageButton {
+            x: 284px;
+            y: 495px;
+            width: 100px;
+            height: 100px;
+            inset: 10px;
+            label: "Anschlag 2";
+            icon: @image-url("assets/button_5.png");
+            selected: root.selected-stop == 2;
+            clicked => {
+                root.select-stop(2);
+            }
+        }
+
+        ImageButton {
+            x: 484px;
+            y: 495px;
+            width: 100px;
+            height: 100px;
+            inset: 10px;
+            label: "Anschlag 3";
+            icon: @image-url("assets/button_4.png");
+            selected: root.selected-stop == 3;
+            clicked => {
+                root.select-stop(3);
+            }
+        }
+
+        ImageButton {
+            x: 644px;
+            y: 495px;
+            width: 100px;
+            height: 100px;
+            inset: 10px;
+            label: "Anschlag 4";
+            icon: @image-url("assets/button_3.png");
+            selected: root.selected-stop == 4;
+            clicked => {
+                root.select-stop(4);
+            }
+        }
+
+        ImageButton {
+            x: 114px;
+            y: 645px;
+            width: 265px;
+            height: 100px;
+            label: "Start";
+            icon: @image-url("assets/button_2.png");
+            enabled: root.start-enabled;
+            clicked => {
+                root.start();
+            }
+        }
+
+        ImageButton {
+            x: 484px;
+            y: 645px;
+            width: 265px;
+            height: 100px;
+            label: "Stop";
+            icon: @image-url("assets/button_1.png");
+            enabled: root.stop-enabled;
+            clicked => {
+                root.stop();
+            }
+        }
+
+        // ---- keypad -------------------------------------------------
+        ImageButton {
+            x: 791px;
+            y: 75px;
+            width: 100px;
+            height: 100px;
+            label: "1";
+            icon: @image-url("assets/button_19.png");
+            clicked => {
+                root.key("1");
+            }
+        }
+
+        ImageButton {
+            x: 931px;
+            y: 75px;
+            width: 100px;
+            height: 100px;
+            label: "2";
+            icon: @image-url("assets/button_18.png");
+            clicked => {
+                root.key("2");
+            }
+        }
+
+        ImageButton {
+            x: 1071px;
+            y: 75px;
+            width: 100px;
+            height: 100px;
+            label: "3";
+            icon: @image-url("assets/button_17.png");
+            clicked => {
+                root.key("3");
+            }
+        }
+
+        ImageButton {
+            x: 791px;
+            y: 215px;
+            width: 100px;
+            height: 100px;
+            label: "4";
+            icon: @image-url("assets/button_14.png");
+            clicked => {
+                root.key("4");
+            }
+        }
+
+        ImageButton {
+            x: 931px;
+            y: 215px;
+            width: 100px;
+            height: 100px;
+            label: "5";
+            icon: @image-url("assets/button_15.png");
+            clicked => {
+                root.key("5");
+            }
+        }
+
+        ImageButton {
+            x: 1071px;
+            y: 215px;
+            width: 100px;
+            height: 100px;
+            label: "6";
+            icon: @image-url("assets/button_16.png");
+            clicked => {
+                root.key("6");
+            }
+        }
+
+        ImageButton {
+            x: 791px;
+            y: 355px;
+            width: 100px;
+            height: 100px;
+            label: "7";
+            icon: @image-url("assets/button_11.png");
+            clicked => {
+                root.key("7");
+            }
+        }
+
+        ImageButton {
+            x: 931px;
+            y: 355px;
+            width: 100px;
+            height: 100px;
+            label: "8";
+            icon: @image-url("assets/button_12.png");
+            clicked => {
+                root.key("8");
+            }
+        }
+
+        ImageButton {
+            x: 1071px;
+            y: 355px;
+            width: 100px;
+            height: 100px;
+            label: "9";
+            icon: @image-url("assets/button_13.png");
+            clicked => {
+                root.key("9");
+            }
+        }
+
+        ImageButton {
+            x: 791px;
+            y: 495px;
+            width: 100px;
+            height: 100px;
+            label: "0";
+            icon: @image-url("assets/button_8.png");
+            clicked => {
+                root.key("0");
+            }
+        }
+
+        ImageButton {
+            x: 931px;
+            y: 495px;
+            width: 100px;
+            height: 100px;
+            label: ".";
+            icon: @image-url("assets/button_9.png");
+            clicked => {
+                root.key(".");
+            }
+        }
+
+        ImageButton {
+            x: 1071px;
+            y: 495px;
+            width: 100px;
+            height: 100px;
+            label: "C";
+            icon: @image-url("assets/button_10.png");
+            clicked => {
+                root.key("C");
+            }
+        }
+
+        ImageButton {
+            x: 791px;
+            y: 645px;
+            width: 380px;
+            height: 100px;
+            label: "Enter";
+            icon: @image-url("assets/button_7.png");
+            enabled: root.enter-enabled;
+            clicked => {
+                root.key("Enter");
+            }
+        }
+
+        // ---- banner (last result, start rejection, latched fault) ---
+        Rectangle {
+            x: 109px;
+            y: 8px;
+            width: 1062px;
+            height: 58px;
+            visible: root.banner-kind != 0;
+            border-radius: 6px;
+            background: root.banner-kind == 3 ? #ff8a80 : (root.banner-kind == 2 ? #ffe082 : #c8e6c9);
+
+            Text {
+                x: 16px;
+                y: 0px;
+                width: root.banner-ack ? parent.width - 260px : parent.width - 32px;
+                height: parent.height;
+                text: root.banner-text;
+                font-size: 26px;
+                color: #000000;
+                vertical-alignment: center;
+                overflow: elide;
+                accessible-role: text;
+                accessible-label: "Meldung";
+                accessible-value: root.banner-text;
+            }
+
+            TouchArea {
+                enabled: !root.banner-ack;
+                clicked => {
+                    root.dismiss-banner();
+                }
+            }
+
+            TextButton {
+                x: parent.width - 236px;
+                y: 6px;
+                width: 228px;
+                height: 46px;
+                visible: root.banner-ack;
+                text: "Quittieren";
+                text-size: 26px;
+                base: #ffffff;
+                clicked => {
+                    root.acknowledge();
+                }
+            }
+        }
+
+        // ---- status line (link, zeroing) ---------------------------
+        Text {
+            x: 114px;
+            y: 755px;
+            width: 1057px;
+            height: 40px;
+            text: root.status-text;
+            font-size: 20px;
+            color: root.status-ok ? #2e7d32 : #c62828;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: text;
+            accessible-label: "Status";
+            accessible-value: root.status-text;
+        }
+    }
+
+    // ================= settings page (CCCCC) =========================
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 1280px;
+        height: 800px;
+        background: #ffffff;
+        visible: root.page == 1 && !root.init-visible;
+
+        Text {
+            x: 200px;
+            y: 75px;
+            width: 500px;
+            height: 100px;
+            text: "Winkel:";
+            font-size: 64px;
+            color: #000000;
+            vertical-alignment: center;
+        }
+
+        ImageButton {
+            x: 720px;
+            y: 75px;
+            width: 380px;
+            height: 100px;
+            label: "Winkel nullen";
+            icon: @image-url("assets/reset_2.png");
+            clicked => {
+                root.zero-angle();
+            }
+        }
+
+        Text {
+            x: 200px;
+            y: 200px;
+            width: 500px;
+            height: 100px;
+            text: "Anschlag:";
+            font-size: 64px;
+            color: #000000;
+            vertical-alignment: center;
+        }
+
+        ImageButton {
+            x: 720px;
+            y: 200px;
+            width: 380px;
+            height: 100px;
+            label: "Anschlag nullen";
+            icon: @image-url("assets/reset_2.png");
+            clicked => {
+                root.zero-length();
+            }
+        }
+
+        ImageButton {
+            x: 720px;
+            y: 500px;
+            width: 380px;
+            height: 100px;
+            label: "Fertig";
+            icon: @image-url("assets/button_finish.png");
+            clicked => {
+                root.settings-done();
+            }
+        }
+
+        // Diagnosis panel
+        Rectangle {
+            x: 120px;
+            y: 330px;
+            width: 560px;
+            height: 440px;
+            background: #eeeeee;
+            border-radius: 6px;
+
+            Text {
+                x: 16px;
+                y: 8px;
+                width: parent.width - 32px;
+                height: 36px;
+                text: "Diagnose";
+                font-size: 26px;
+                font-weight: 700;
+                color: #000000;
+            }
+
+            Text {
+                x: 16px;
+                y: 48px;
+                width: parent.width - 32px;
+                height: parent.height - 56px;
+                text: root.diag-text;
+                font-size: 17px;
+                color: #000000;
+                wrap: word-wrap;
+                vertical-alignment: top;
+                accessible-role: text;
+                accessible-label: "Diagnose";
+                accessible-value: root.diag-text;
+            }
+        }
+    }
+
+    // ================= zeroing dialog ================================
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 1280px;
+        height: 800px;
+        background: #ffffff;
+        visible: root.init-visible;
+
+        Text {
+            x: 40px;
+            y: 100px;
+            width: 1200px;
+            height: 200px;
+            text: root.init-text;
+            font-size: 64px;
+            color: #000000;
+            wrap: word-wrap;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            accessible-role: text;
+            accessible-label: "Nullstellung";
+            accessible-value: root.init-text;
+        }
+
+        ImageButton {
+            x: 460px;
+            y: 500px;
+            width: 380px;
+            height: 100px;
+            label: "Bestätigen";
+            icon: @image-url("assets/button_7.png");
+            clicked => {
+                root.init-confirm();
+            }
+        }
+    }
+
+    // ================= simulator panel (--simulate) ==================
+    Rectangle {
+        x: 1280px;
+        y: 0px;
+        width: 320px;
+        height: 800px;
+        visible: root.sim-visible;
+        background: #f3f3f3;
+
+        VerticalLayout {
+            padding: 12px;
+            spacing: 8px;
+
+            Text {
+                text: "Simulator";
+                font-size: 26px;
+                font-weight: 700;
+                color: #000000;
+            }
+
+            Text {
+                text: root.sim-status;
+                font-size: 17px;
+                color: #000000;
+                wrap: word-wrap;
+                accessible-role: text;
+                accessible-label: "Simulatorstatus";
+                accessible-value: root.sim-status;
+            }
+
+            Text {
+                text: root.sim-speed;
+                font-size: 17px;
+                color: #000000;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                TextButton {
+                    height: 44px;
+                    text: "Langsamer";
+                    clicked => {
+                        root.sim-action(0);
+                    }
+                }
+
+                TextButton {
+                    height: 44px;
+                    text: "Schneller";
+                    clicked => {
+                        root.sim-action(1);
+                    }
+                }
+            }
+
+            Text {
+                text: "Anschlag bewegen";
+                font-size: 17px;
+                color: #000000;
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                TextButton {
+                    height: 44px;
+                    text: "-100";
+                    clicked => {
+                        root.sim-action(2);
+                    }
+                }
+
+                TextButton {
+                    height: 44px;
+                    text: "-10";
+                    clicked => {
+                        root.sim-action(3);
+                    }
+                }
+
+                TextButton {
+                    height: 44px;
+                    text: "+10";
+                    clicked => {
+                        root.sim-action(4);
+                    }
+                }
+
+                TextButton {
+                    height: 44px;
+                    text: "+100";
+                    clicked => {
+                        root.sim-action(5);
+                    }
+                }
+            }
+
+            HorizontalLayout {
+                spacing: 8px;
+                TextButton {
+                    height: 44px;
+                    text: "Fern-START";
+                    base: #a5d6a7;
+                    clicked => {
+                        root.sim-action(6);
+                    }
+                }
+
+                TextButton {
+                    height: 44px;
+                    text: "Fern-STOP";
+                    base: #ef9a9a;
+                    clicked => {
+                        root.sim-action(7);
+                    }
+                }
+            }
+
+            Text {
+                text: "Fehler einspeisen";
+                font-size: 17px;
+                color: #000000;
+            }
+
+            TextButton {
+                height: 44px;
+                text: "Winkelflanken verlieren";
+                clicked => {
+                    root.sim-action(8);
+                }
+            }
+
+            TextButton {
+                height: 44px;
+                text: "Längenflanken verlieren";
+                clicked => {
+                    root.sim-action(12);
+                }
+            }
+
+            TextButton {
+                height: 44px;
+                text: "Winkelencoder klemmt";
+                active: root.sim-stuck;
+                active-color: #ffb74d;
+                clicked => {
+                    root.sim-action(9);
+                }
+            }
+
+            TextButton {
+                height: 44px;
+                text: "Biegewange blockiert";
+                active: root.sim-jammed;
+                active-color: #ffb74d;
+                clicked => {
+                    root.sim-action(10);
+                }
+            }
+
+            TextButton {
+                height: 44px;
+                text: "Relais vertauscht";
+                active: root.sim-reversed;
+                active-color: #ffb74d;
+                clicked => {
+                    root.sim-action(11);
+                }
+            }
+
+            Rectangle { }
+        }
+    }
+}

@@ -1,0 +1,56 @@
+[package]
+name = "bend-hmi"
+description = "Operator application of the bend control (binary `bend-control`): Slint GUI, settings persistence, backend selection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[lib]
+name = "bend_hmi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bend-control"
+path = "src/main.rs"
+
+[features]
+# Desktop window (Windows, Linux with X11/Wayland, development PC).
+default = ["desktop"]
+desktop = ["slint/backend-winit", "slint/renderer-femtovg", "slint/renderer-software"]
+# Raspberry Pi without a window system: KMS/DRM output, libinput for the
+# touch screen, devices opened directly (service runs with access to
+# /dev/dri and /dev/input). Software fallback: SLINT_BACKEND=linuxkms-software.
+kms = [
+    "slint/backend-linuxkms",
+    "slint/backend-linuxkms-libinput",
+    "slint/renderer-femtovg",
+    "slint/renderer-software",
+]
+# KMS plus libseat (seatd / logind) for running without root rights.
+kms-libseat = ["kms", "slint/backend-linuxkms-libseat"]
+
+[dependencies]
+bend-core = { workspace = true, features = ["std"] }
+bend-api = { workspace = true }
+bend-config = { workspace = true }
+bend-ctl = { workspace = true }
+bend-link = { workspace = true }
+bend-io-linux = { workspace = true }
+bend-proto = { workspace = true }
+slint = { workspace = true }
+clap = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sd-notify = { workspace = true }
+
+[build-dependencies]
+slint-build = { workspace = true }
+
+[dev-dependencies]
+i-slint-backend-testing = { workspace = true }
+
+[lints]
+workspace = true

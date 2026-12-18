@@ -10,6 +10,7 @@ members = [
     "crates/bend-link",
     "crates/bend-io-linux",
     "tools/enc-probe",
+    "apps/bend-hmi",
 ]
 # The STM32 firmware is built for thumbv7m-none-eabi with its own profile.
 exclude = ["firmware/stm32f103"]
@@ -41,6 +42,13 @@ postcard = { version = "1", default-features = false }
 proptest = "1"
 # libudev is only needed for port enumeration, not for opening a port.
 serialport = { version = "4.10.1", default-features = false }
+# Operator application (apps/bend-hmi). The GUI backends are chosen by the
+# features of bend-hmi (`desktop`, `kms`).
+slint = { version = "=1.19.1", default-features = false, features = ["std", "compat-1-18"] }
+slint-build = "=1.19.1"
+i-slint-backend-testing = "=1.19.1"
+clap = { version = "4.6.10", features = ["derive"] }
+sd-notify = "0.5.0"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

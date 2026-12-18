@@ -1,0 +1,1204 @@
+//! State and decisions of the operator interface, independent of Slint.
+//!
+//! [`UiModel`] receives operator input (keypad, buttons), machine
+//! snapshots and machine events, and answers with [`Effect`]s (commands
+//! for the machine, changes for `Settings.INI`). [`UiModel::view`] renders
+//! everything the `.slint` file shows into a plain [`View`], so the GUI
+//! only copies fields into properties.
+//!
+//! Behaviour follows `gui.py` of the Python version:
+//!
+//! * The keypad edits either the target angle ("Soll") or the stop
+//!   position ("Anschlag"), see [`bend_core::keypad::KeypadModel`]. While
+//!   typing, the edited field shows the typed text (`"90°"` / `"500"`).
+//! * Enter on an invalid angle shows `Error`; a valid angle is stored as
+//!   `set_angle` and sent to the machine as the new target.
+//! * Enter on a stop position computes a new offset so that the display
+//!   shows the entered value at the current length (kept in memory only,
+//!   like Python; selecting a stop button restores the stored offset).
+//! * Five `C` in a row open the settings page.
+//! * The four stop buttons select `offset_0..3`; the selection is stored
+//!   as `stop_offset` (1..4).
+//! * Length changes below 0.1 mm are not redrawn.
+//! * Negative angles are shown as `0.0°`.
+//! * At start-up the zeroing dialogs ask for the beam and then the stop
+//!   zero position.
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+
+use bend_api::{Backend, BendResult, Cmd, MachineEvent, PhaseKind, Relays, Snapshot};
+use bend_config::Update;
+use bend_core::keypad::{EditTarget, Key, KeypadAction, KeypadModel, compute_stop_offset};
+use bend_core::settings::stop_offset_for;
+use bend_core::units::{AngleText, LengthText, SetAngleText, length_changed};
+use bend_core::{MachineParams, Settings};
+
+/// Text of the zeroing dialog for the beam (from `gui.py`).
+pub const INIT_ANGLE_TEXT: &str = "Biegewange auf Nullstellung fahren und mit Enter bestätigen";
+/// Text of the zeroing dialog for the stop (from `gui.py`).
+pub const INIT_LENGTH_TEXT: &str = "Anschlag auf Nullstellung fahren und mit Enter bestätigen";
+/// Text shown in the target field after an invalid entry (as in Python).
+pub const ERROR_TEXT: &str = "Error";
+/// Number of diagnostic messages kept for the diagnosis panel.
+pub const MAX_MESSAGES: usize = 8;
+
+/// Something the GUI has to carry out for the model.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Effect {
+    /// Send a command to the machine.
+    Cmd(Cmd),
+    /// Store a change in `Settings.INI` (through the persister).
+    Persist(Update),
+}
+
+/// Page shown below the dialogs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Page {
+    /// Main page with the keypad.
+    #[default]
+    Main,
+    /// Settings page (zeroing, diagnosis), opened with `CCCCC`.
+    Settings,
+}
+
+impl Page {
+    /// Number used by the `.slint` file.
+    pub fn code(self) -> i32 {
+        match self {
+            Page::Main => 0,
+            Page::Settings => 1,
+        }
+    }
+}
+
+/// Open zeroing dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitStep {
+    /// Beam to zero; with `then_length` the stop dialog follows (start-up).
+    Angle {
+        /// Continue with [`InitStep::Length`] after confirming.
+        then_length: bool,
+    },
+    /// Stop to zero.
+    Length,
+}
+
+impl InitStep {
+    /// Dialog text.
+    pub fn text(self) -> &'static str {
+        match self {
+            InitStep::Angle { .. } => INIT_ANGLE_TEXT,
+            InitStep::Length => INIT_LENGTH_TEXT,
+        }
+    }
+}
+
+/// Colour class of the message banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BannerKind {
+    /// No banner.
+    #[default]
+    None,
+    /// Normal result (bend done).
+    Info,
+    /// Something the operator should notice (stop, rejected start).
+    Warning,
+    /// Fault or lost connection.
+    Error,
+}
+
+impl BannerKind {
+    /// Number used by the `.slint` file.
+    pub fn code(self) -> i32 {
+        match self {
+            BannerKind::None => 0,
+            BannerKind::Info => 1,
+            BannerKind::Warning => 2,
+            BannerKind::Error => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Banner {
+    kind: BannerKind,
+    text: String,
+    /// Set for the "connection lost" banner, cleared by `LinkUp`.
+    link: bool,
+}
+
+/// Everything the GUI shows, as plain values.
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    /// Target angle field ("Soll").
+    pub soll_text: String,
+    /// Current angle field ("Ist").
+    pub ist_text: String,
+    /// Stop position field ("Anschlag").
+    pub anschlag_text: String,
+    /// The keypad edits the angle (otherwise the stop position).
+    pub edit_angle: bool,
+    /// Enter key enabled.
+    pub enter_enabled: bool,
+    /// Start button enabled.
+    pub start_enabled: bool,
+    /// Stop button enabled.
+    pub stop_enabled: bool,
+    /// Selected stop button 1..=4 (shown red).
+    pub selected_stop: u8,
+    /// Banner colour.
+    pub banner_kind: BannerKind,
+    /// Banner text.
+    pub banner_text: String,
+    /// Show the `Quittieren` button (latched fault).
+    pub banner_ack: bool,
+    /// Status line (connection, zeroing).
+    pub status_text: String,
+    /// Everything in the status line is fine.
+    pub status_ok: bool,
+    /// Page below the dialogs.
+    pub page: Page,
+    /// Text of the open zeroing dialog.
+    pub init_text: Option<&'static str>,
+    /// Diagnosis panel of the settings page.
+    pub diag_text: String,
+}
+
+/// State of the operator interface.
+#[derive(Debug, Clone)]
+pub struct UiModel {
+    settings: Settings,
+    params: MachineParams,
+    backend: Backend,
+    keypad: KeypadModel,
+    /// The edited field shows the typed text.
+    typing: bool,
+    /// The target field shows [`ERROR_TEXT`].
+    angle_error: bool,
+    set_angle: f64,
+    stop_index: u8,
+    stop_offset: f64,
+    /// Displayed length in mm (`None` = take the next value).
+    length_mm: Option<f64>,
+    angle_deg: f64,
+    page: Page,
+    init: Option<InitStep>,
+    banner: Option<Banner>,
+    snapshot: Snapshot,
+    messages: VecDeque<String>,
+    persist_error: Option<String>,
+    quit: bool,
+}
+
+impl UiModel {
+    /// Model for loaded `settings` on `backend`. With `zero_dialogs` the
+    /// start-up zeroing dialogs are shown (beam, then stop).
+    ///
+    /// Returns the effects of the start-up: the stored target angle is sent
+    /// to the machine.
+    pub fn create(
+        settings: Settings,
+        backend: Backend,
+        zero_dialogs: bool,
+    ) -> (UiModel, Vec<Effect>) {
+        let params = settings.machine_params();
+        let stop_index = if stop_offset_for(settings.stop_index, &settings.offsets).is_some() {
+            settings.stop_index
+        } else {
+            1
+        };
+        let model = UiModel {
+            keypad: KeypadModel::new(settings.max_angle),
+            typing: false,
+            angle_error: false,
+            set_angle: settings.set_angle,
+            stop_index,
+            stop_offset: settings.stop_offset(),
+            length_mm: None,
+            angle_deg: 0.0,
+            page: Page::Main,
+            init: zero_dialogs.then_some(InitStep::Angle { then_length: true }),
+            banner: None,
+            snapshot: Snapshot::default(),
+            messages: VecDeque::new(),
+            persist_error: None,
+            quit: false,
+            params,
+            backend,
+            settings,
+        };
+        let effects = vec![Effect::Cmd(Cmd::SetTarget(
+            model.params.angle_counts(model.set_angle),
+        ))];
+        (model, effects)
+    }
+
+    /// Machine parameters derived from the settings.
+    pub fn params(&self) -> &MachineParams {
+        &self.params
+    }
+
+    /// Stored target angle in degrees.
+    pub fn set_angle(&self) -> f64 {
+        self.set_angle
+    }
+
+    /// Offset of the stop in use, in mm.
+    pub fn stop_offset(&self) -> f64 {
+        self.stop_offset
+    }
+
+    /// Selected stop button 1..=4.
+    pub fn stop_index(&self) -> u8 {
+        self.stop_index
+    }
+
+    /// Displayed length from the encoder in mm (without offset).
+    pub fn length_mm(&self) -> f64 {
+        self.length_mm.unwrap_or(0.0)
+    }
+
+    /// Field the keypad edits.
+    pub fn edit_target(&self) -> EditTarget {
+        self.keypad.target()
+    }
+
+    /// Page below the dialogs.
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    /// Open zeroing dialog.
+    pub fn init_step(&self) -> Option<InitStep> {
+        self.init
+    }
+
+    /// Latest snapshot.
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    /// The application should end (the local control loop is gone).
+    pub fn should_quit(&self) -> bool {
+        self.quit
+    }
+
+    /// Messages for the diagnosis panel, oldest first.
+    pub fn messages(&self) -> impl Iterator<Item = &str> {
+        self.messages.iter().map(String::as_str)
+    }
+
+    // ---- operator input ---------------------------------------------
+
+    /// A keypad key on the main page.
+    pub fn press_key(&mut self, key: Key) -> Vec<Effect> {
+        if self.init.is_some() || self.page != Page::Main {
+            return Vec::new();
+        }
+        let editing_angle = self.keypad.target() == EditTarget::Angle;
+        match self.keypad.press(key) {
+            KeypadAction::Edited | KeypadAction::Ignored | KeypadAction::Cleared => {
+                self.typing = true;
+                if editing_angle {
+                    self.angle_error = false;
+                }
+                Vec::new()
+            }
+            KeypadAction::SetAngle(v) => {
+                self.typing = false;
+                self.angle_error = false;
+                self.set_angle = v;
+                vec![
+                    Effect::Persist(Update::SetAngle(v)),
+                    Effect::Cmd(Cmd::SetTarget(self.params.angle_counts(v))),
+                ]
+            }
+            KeypadAction::AngleError(_) => {
+                self.typing = false;
+                self.angle_error = true;
+                Vec::new()
+            }
+            KeypadAction::SetStopPosition(position) => {
+                self.typing = false;
+                self.stop_offset = compute_stop_offset(position, self.length_mm());
+                Vec::new()
+            }
+            KeypadAction::StopPositionError(_) => {
+                self.typing = false;
+                Vec::new()
+            }
+            KeypadAction::OpenSettings => {
+                self.typing = false;
+                self.page = Page::Settings;
+                Vec::new()
+            }
+        }
+    }
+
+    /// Selects the field the keypad edits ("Soll:" / "Anschlag:").
+    /// Switching the field discards a half-typed input.
+    pub fn select_edit(&mut self, target: EditTarget) {
+        if self.init.is_some() || self.page != Page::Main {
+            return;
+        }
+        if self.keypad.target() != target {
+            self.keypad = KeypadModel::new(self.settings.max_angle);
+            self.keypad.set_target(target);
+            self.typing = false;
+        }
+    }
+
+    /// One of the four stop buttons (1..=4).
+    pub fn select_stop(&mut self, index: u8) -> Vec<Effect> {
+        if self.init.is_some() || self.page != Page::Main {
+            return Vec::new();
+        }
+        let Some(offset) = stop_offset_for(index, &self.settings.offsets) else {
+            return Vec::new();
+        };
+        self.stop_index = index;
+        self.stop_offset = offset;
+        if self.keypad.target() == EditTarget::StopPosition && self.typing {
+            // The field shows the stop position again: drop the input.
+            self.keypad = KeypadModel::new(self.settings.max_angle);
+            self.keypad.set_target(EditTarget::StopPosition);
+            self.typing = false;
+        }
+        vec![Effect::Persist(Update::StopIndex(index))]
+    }
+
+    /// Start button.
+    pub fn start(&mut self) -> Vec<Effect> {
+        if !self.start_enabled() {
+            return Vec::new();
+        }
+        if self.banner.as_ref().is_some_and(|b| !b.link) {
+            self.banner = None;
+        }
+        vec![Effect::Cmd(Cmd::Start)]
+    }
+
+    /// Stop button. Always sent, whatever the GUI state.
+    pub fn stop(&mut self) -> Vec<Effect> {
+        vec![Effect::Cmd(Cmd::Stop)]
+    }
+
+    /// `Quittieren` in the banner.
+    pub fn acknowledge(&mut self) -> Vec<Effect> {
+        if self.banner.as_ref().is_some_and(|b| !b.link) {
+            self.banner = None;
+        }
+        vec![Effect::Cmd(Cmd::Acknowledge)]
+    }
+
+    /// Tap on the banner: hide it (a latched fault stays visible).
+    pub fn dismiss_banner(&mut self) {
+        if self.banner.as_ref().is_some_and(|b| !b.link) {
+            self.banner = None;
+        }
+    }
+
+    /// Settings page: "Winkel nullen" opens the beam zeroing dialog.
+    pub fn open_zero_angle(&mut self) {
+        if self.page == Page::Settings && self.init.is_none() {
+            self.init = Some(InitStep::Angle { then_length: false });
+        }
+    }
+
+    /// Settings page: "Anschlag nullen" opens the stop zeroing dialog.
+    pub fn open_zero_length(&mut self) {
+        if self.page == Page::Settings && self.init.is_none() {
+            self.init = Some(InitStep::Length);
+        }
+    }
+
+    /// Settings page: "Fertig".
+    pub fn settings_done(&mut self) {
+        if self.init.is_none() {
+            self.page = Page::Main;
+        }
+    }
+
+    /// Enter in the zeroing dialog.
+    pub fn init_confirm(&mut self) -> Vec<Effect> {
+        match self.init {
+            None => Vec::new(),
+            Some(InitStep::Angle { then_length }) => {
+                self.init = then_length.then_some(InitStep::Length);
+                vec![Effect::Cmd(Cmd::ZeroAngle)]
+            }
+            Some(InitStep::Length) => {
+                self.init = None;
+                // Show the new length at once, even if it moved < 0.1 mm.
+                self.length_mm = None;
+                vec![Effect::Cmd(Cmd::ZeroLength)]
+            }
+        }
+    }
+
+    // ---- machine and environment ------------------------------------
+
+    /// New snapshot from the machine.
+    pub fn apply_snapshot(&mut self, snapshot: &Snapshot) {
+        self.snapshot = *snapshot;
+        self.angle_deg = self.params.angle_deg(snapshot.angle);
+        let length = self.params.length_mm(snapshot.length);
+        if self.length_mm.is_none_or(|old| length_changed(old, length)) {
+            self.length_mm = Some(length);
+        }
+    }
+
+    /// An event from the machine.
+    pub fn apply_event(&mut self, event: MachineEvent) {
+        match event {
+            MachineEvent::Finished(result) => {
+                let (kind, text) = match result {
+                    BendResult::Done => (BannerKind::Info, "Biegung fertig".to_owned()),
+                    BendResult::Stopped => (BannerKind::Warning, "Biegung gestoppt".to_owned()),
+                    other => (BannerKind::Error, format!("Biegung abgebrochen: {other}")),
+                };
+                self.set_banner(kind, text);
+            }
+            MachineEvent::StartRejected(e) => {
+                self.set_banner(BannerKind::Warning, format!("Start abgelehnt: {e}"));
+            }
+            MachineEvent::CommandRejected(cmd) => {
+                self.set_banner(
+                    BannerKind::Warning,
+                    format!("Befehl abgelehnt: {}", cmd_name(&cmd)),
+                );
+            }
+            MachineEvent::LinkUp => {
+                self.push_message("Steuerung verbunden".to_owned());
+                if self.banner.as_ref().is_some_and(|b| b.link) {
+                    self.banner = None;
+                }
+            }
+            MachineEvent::LinkDown => {
+                let text = "Verbindung zur Steuerung getrennt".to_owned();
+                self.push_message(text.clone());
+                self.banner = Some(Banner {
+                    kind: BannerKind::Error,
+                    text,
+                    link: true,
+                });
+                if self.backend != Backend::Mcu {
+                    // The local control loop has ended (SIGTERM on the Pi,
+                    // I/O error): end the application, systemd restarts it.
+                    self.quit = true;
+                }
+            }
+            MachineEvent::Diagnostic(text) => {
+                self.push_message(text.clone());
+                self.set_banner(BannerKind::Warning, text);
+            }
+        }
+    }
+
+    /// Warnings found while loading the settings (shown at start-up).
+    pub fn add_warnings(&mut self, warnings: impl IntoIterator<Item = String>) {
+        let mut first = None;
+        for w in warnings {
+            if first.is_none() {
+                first = Some(w.clone());
+            }
+            self.push_message(w);
+        }
+        if let Some(w) = first {
+            self.set_banner(BannerKind::Warning, w);
+        }
+    }
+
+    /// Last save error of the persister (`None` = saved fine).
+    pub fn set_persist_error(&mut self, error: Option<String>) {
+        self.persist_error = error;
+    }
+
+    fn set_banner(&mut self, kind: BannerKind, text: String) {
+        self.banner = Some(Banner {
+            kind,
+            text,
+            link: false,
+        });
+    }
+
+    fn push_message(&mut self, text: String) {
+        if self.messages.len() >= MAX_MESSAGES {
+            self.messages.pop_front();
+        }
+        self.messages.push_back(text);
+    }
+
+    // ---- view -------------------------------------------------------
+
+    fn start_enabled(&self) -> bool {
+        !self.snapshot.phase.is_active() && self.snapshot.link_ok && self.init.is_none()
+    }
+
+    fn stop_enabled(&self) -> bool {
+        self.snapshot.phase.is_active() || self.snapshot.relays != Relays::Off
+    }
+
+    /// Target field text.
+    pub fn soll_text(&self) -> String {
+        if self.typing && self.keypad.target() == EditTarget::Angle {
+            format!("{}°", self.keypad.input())
+        } else if self.angle_error {
+            ERROR_TEXT.to_owned()
+        } else {
+            SetAngleText(self.set_angle).to_string()
+        }
+    }
+
+    /// Current angle text.
+    pub fn ist_text(&self) -> String {
+        AngleText(self.angle_deg).to_string()
+    }
+
+    /// Stop position text.
+    pub fn anschlag_text(&self) -> String {
+        if self.typing && self.keypad.target() == EditTarget::StopPosition {
+            self.keypad.input().to_owned()
+        } else {
+            LengthText {
+                length: self.length_mm(),
+                stop_offset: self.stop_offset,
+            }
+            .to_string()
+        }
+    }
+
+    fn status(&self) -> (String, bool) {
+        let s = &self.snapshot;
+        let mut text = String::new();
+        text.push_str(if s.link_ok {
+            "Steuerung verbunden"
+        } else {
+            "Steuerung nicht verbunden"
+        });
+        text.push_str(if s.angle_zeroed {
+            "  |  Winkel genullt"
+        } else {
+            "  |  Winkel nicht genullt"
+        });
+        text.push_str(if s.length_zeroed {
+            "  |  Anschlag genullt"
+        } else {
+            "  |  Anschlag nicht genullt"
+        });
+        if let Some(e) = &self.persist_error {
+            let _ = write!(text, "  |  {e}");
+        }
+        let ok = s.link_ok && s.angle_zeroed && s.length_zeroed && self.persist_error.is_none();
+        (text, ok)
+    }
+
+    /// Diagnosis panel text.
+    pub fn diag_text(&self) -> String {
+        let s = &self.snapshot;
+        let mut t = String::new();
+        let backend = s.backend.unwrap_or(self.backend);
+        let _ = writeln!(t, "Backend: {}", backend_name(backend));
+        let _ = writeln!(
+            t,
+            "Verbindung: {}",
+            if s.link_ok { "OK" } else { "getrennt" }
+        );
+        match s.firmware {
+            Some((a, b, c)) => {
+                let _ = writeln!(t, "Firmware: {a}.{b}.{c}");
+            }
+            None => {
+                let _ = writeln!(t, "Firmware: –");
+            }
+        }
+        let _ = writeln!(
+            t,
+            "Verlorene Flanken: Winkel {}, Länge {}",
+            s.lost_edges_angle, s.lost_edges_length
+        );
+        let _ = writeln!(t, "Max. Latenz: {} µs", s.max_latency_us);
+        let _ = writeln!(
+            t,
+            "Fern-START: {}  Fern-STOP: {}",
+            on_off(s.remote_start),
+            on_off(s.remote_stop)
+        );
+        let _ = writeln!(t, "Relais: {}", relays_name(s.relays));
+        let _ = writeln!(t, "Phase: {}", phase_name(s.phase));
+        if let Some(f) = s.fault {
+            let _ = writeln!(t, "Störung: {f}");
+        }
+        if let Some(e) = &self.persist_error {
+            let _ = writeln!(t, "Einstellungen: {e}");
+        }
+        if !self.messages.is_empty() {
+            let _ = writeln!(t, "Meldungen:");
+            for m in &self.messages {
+                let _ = writeln!(t, "  {m}");
+            }
+        }
+        while t.ends_with('\n') {
+            t.pop();
+        }
+        t
+    }
+
+    /// Everything the GUI shows.
+    pub fn view(&self) -> View {
+        let (banner_kind, banner_text, banner_ack) = match (self.snapshot.fault, &self.banner) {
+            (Some(fault), _) => (
+                BannerKind::Error,
+                format!("Störung: {fault} – bitte quittieren"),
+                true,
+            ),
+            (None, Some(b)) => (b.kind, b.text.clone(), false),
+            (None, None) => (BannerKind::None, String::new(), false),
+        };
+        let (status_text, status_ok) = self.status();
+        View {
+            soll_text: self.soll_text(),
+            ist_text: self.ist_text(),
+            anschlag_text: self.anschlag_text(),
+            edit_angle: self.keypad.target() == EditTarget::Angle,
+            enter_enabled: self.keypad.enter_enabled(),
+            start_enabled: self.start_enabled(),
+            stop_enabled: self.stop_enabled(),
+            selected_stop: self.stop_index,
+            banner_kind,
+            banner_text,
+            banner_ack,
+            status_text,
+            status_ok,
+            page: self.page,
+            init_text: self.init.map(InitStep::text),
+            diag_text: self.diag_text(),
+        }
+    }
+}
+
+/// Keypad key for a key name of the `.slint` file (`"0"`..`"9"`, `"."`,
+/// `"C"`, `"Enter"`).
+pub fn key_from_name(name: &str) -> Option<Key> {
+    if name == "Enter" {
+        return Some(Key::Enter);
+    }
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Key::from_char(c),
+        _ => None,
+    }
+}
+
+/// German name of a command (rejection messages).
+pub fn cmd_name(cmd: &Cmd) -> &'static str {
+    match cmd {
+        Cmd::SetParams(_) => "Parameter übernehmen",
+        Cmd::SetTarget(_) => "Sollwinkel übernehmen",
+        Cmd::Start => "Start",
+        Cmd::Stop => "Stop",
+        Cmd::ZeroAngle => "Winkel nullen",
+        Cmd::ZeroLength => "Anschlag nullen",
+        Cmd::Acknowledge => "Quittieren",
+    }
+}
+
+/// German description of a backend.
+pub fn backend_name(backend: Backend) -> &'static str {
+    match backend {
+        Backend::Gpio => "gpio (Raspberry Pi GPIO)",
+        Backend::Mcu => "mcu (STM32-Steuerung)",
+        Backend::Sim => "sim (Simulator)",
+    }
+}
+
+fn on_off(active: bool) -> &'static str {
+    if active { "aktiv" } else { "aus" }
+}
+
+fn relays_name(relays: Relays) -> &'static str {
+    match relays {
+        Relays::Off => "aus",
+        Relays::Up => "AUF",
+        Relays::Down => "AB",
+    }
+}
+
+fn phase_name(phase: PhaseKind) -> &'static str {
+    match phase {
+        PhaseKind::Idle => "bereit",
+        PhaseKind::MovingUp => "fährt hoch",
+        PhaseKind::Dwell => "verweilt",
+        PhaseKind::MovingDown => "fährt zurück",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bend_api::StartError;
+
+    /// Settings of `tests/test_gui.py`.
+    fn settings() -> Settings {
+        let pairs = [
+            ("set_angle", "55.9"),
+            ("stop_offset", "1"),
+            ("offset_0", "68.0"),
+            ("offset_1", "700.0"),
+            ("offset_2", "438.0"),
+            ("offset_3", "1138.0"),
+            ("max_angle", "120"),
+        ];
+        Settings::load(
+            |k| pairs.iter().find(|(key, _)| *key == k).map(|(_, v)| *v),
+            |_| {},
+        )
+        .unwrap()
+    }
+
+    fn model() -> UiModel {
+        UiModel::create(settings(), Backend::Sim, false).0
+    }
+
+    fn keys(m: &mut UiModel, keys: &[&str]) -> Vec<Effect> {
+        let mut all = Vec::new();
+        for k in keys {
+            all.extend(m.press_key(key_from_name(k).unwrap()));
+        }
+        all
+    }
+
+    /// x4 length counts for `mm` with length_divisor 20.
+    fn length_counts(mm: f64) -> i64 {
+        (mm * 80.0).round() as i64
+    }
+
+    fn snap_length(m: &mut UiModel, mm: f64) {
+        let s = Snapshot {
+            length: length_counts(mm),
+            ..*m.snapshot()
+        };
+        m.apply_snapshot(&s);
+    }
+
+    #[test]
+    fn startup_loads_settings_and_shows_texts() {
+        let (m, effects) = UiModel::create(settings(), Backend::Sim, false);
+        assert_eq!(m.set_angle(), 55.9);
+        assert_eq!(m.stop_offset(), 68.0);
+        let v = m.view();
+        assert_eq!(v.soll_text, "55.9°");
+        assert_eq!(v.anschlag_text, "68.0");
+        assert_eq!(v.ist_text, "0.0°");
+        assert_eq!(v.selected_stop, 1);
+        assert!(v.edit_angle);
+        assert!(!v.enter_enabled);
+        assert_eq!(v.page, Page::Main);
+        assert_eq!(v.init_text, None);
+        // 55.9° * 10 * 4 = 2236 counts
+        assert_eq!(effects, vec![Effect::Cmd(Cmd::SetTarget(2236))]);
+    }
+
+    #[test]
+    fn startup_with_zero_dialogs() {
+        let (mut m, _) = UiModel::create(settings(), Backend::Gpio, true);
+        assert_eq!(m.view().init_text, Some(INIT_ANGLE_TEXT));
+        // keypad and stop buttons are blocked while the dialog is open
+        assert!(keys(&mut m, &["9"]).is_empty());
+        assert_eq!(m.soll_text(), "55.9°");
+        assert!(m.select_stop(2).is_empty());
+        assert_eq!(m.init_confirm(), vec![Effect::Cmd(Cmd::ZeroAngle)]);
+        assert_eq!(m.view().init_text, Some(INIT_LENGTH_TEXT));
+        assert_eq!(m.init_confirm(), vec![Effect::Cmd(Cmd::ZeroLength)]);
+        assert_eq!(m.view().init_text, None);
+        assert!(m.init_confirm().is_empty());
+    }
+
+    #[test]
+    fn enter_new_angle_is_saved_and_sent() {
+        let mut m = model();
+        assert!(keys(&mut m, &["9", "0"]).is_empty());
+        assert_eq!(m.soll_text(), "90°");
+        assert!(m.view().enter_enabled);
+        let e = keys(&mut m, &["Enter"]);
+        assert_eq!(
+            e,
+            vec![
+                Effect::Persist(Update::SetAngle(90.0)),
+                Effect::Cmd(Cmd::SetTarget(3600)),
+            ]
+        );
+        assert_eq!(m.set_angle(), 90.0);
+        assert_eq!(m.soll_text(), "90°");
+        assert!(!m.view().enter_enabled);
+    }
+
+    #[test]
+    fn enter_with_empty_input_does_not_crash() {
+        let mut m = model();
+        assert!(keys(&mut m, &["Enter"]).is_empty());
+        assert_eq!(m.set_angle(), 55.9);
+        // Python showed "Error" here, too.
+        assert_eq!(m.soll_text(), ERROR_TEXT);
+    }
+
+    #[test]
+    fn angle_above_max_rejected() {
+        let mut m = model();
+        assert!(keys(&mut m, &["1", "5", "0", "Enter"]).is_empty());
+        assert_eq!(m.set_angle(), 55.9);
+        assert_eq!(m.soll_text(), "Error");
+        // typing again replaces the error text
+        keys(&mut m, &["4"]);
+        assert_eq!(m.soll_text(), "4°");
+    }
+
+    #[test]
+    fn clear_key() {
+        let mut m = model();
+        keys(&mut m, &["4", "5", "C"]);
+        assert_eq!(m.soll_text(), "°");
+        assert!(!m.view().enter_enabled);
+        // a following Enter is an empty input
+        keys(&mut m, &["Enter"]);
+        assert_eq!(m.set_angle(), 55.9);
+    }
+
+    #[test]
+    fn five_c_open_settings_again_and_again() {
+        let mut m = model();
+        keys(&mut m, &["C", "C", "C", "C"]);
+        assert_eq!(m.page(), Page::Main);
+        keys(&mut m, &["C"]);
+        assert_eq!(m.page(), Page::Settings);
+        // keypad is not active on the settings page
+        assert!(keys(&mut m, &["9", "Enter"]).is_empty());
+        m.settings_done();
+        assert_eq!(m.page(), Page::Main);
+        assert_eq!(m.soll_text(), "55.9°");
+        keys(&mut m, &["C"; 5]);
+        assert_eq!(m.page(), Page::Settings);
+        m.settings_done();
+    }
+
+    #[test]
+    fn settings_page_zero_dialogs_are_single() {
+        let mut m = model();
+        m.open_zero_angle(); // only on the settings page
+        assert_eq!(m.init_step(), None);
+        keys(&mut m, &["C"; 5]);
+        m.open_zero_angle();
+        assert_eq!(m.view().init_text, Some(INIT_ANGLE_TEXT));
+        m.settings_done(); // ignored while the dialog is open
+        assert_eq!(m.page(), Page::Settings);
+        assert_eq!(m.init_confirm(), vec![Effect::Cmd(Cmd::ZeroAngle)]);
+        assert_eq!(m.init_step(), None);
+        assert_eq!(m.page(), Page::Settings);
+        m.open_zero_length();
+        assert_eq!(m.view().init_text, Some(INIT_LENGTH_TEXT));
+        assert_eq!(m.init_confirm(), vec![Effect::Cmd(Cmd::ZeroLength)]);
+        assert_eq!(m.init_step(), None);
+        m.settings_done();
+        assert_eq!(m.page(), Page::Main);
+    }
+
+    #[test]
+    fn select_stop_button() {
+        let mut m = model();
+        assert_eq!(
+            m.select_stop(3),
+            vec![Effect::Persist(Update::StopIndex(3))]
+        );
+        assert_eq!(m.stop_offset(), 438.0);
+        assert_eq!(m.view().selected_stop, 3);
+        assert_eq!(m.anschlag_text(), "438.0");
+        assert!(m.select_stop(0).is_empty());
+        assert!(m.select_stop(5).is_empty());
+        assert_eq!(m.view().selected_stop, 3);
+        m.select_stop(4);
+        assert_eq!(m.stop_offset(), 1138.0);
+    }
+
+    #[test]
+    fn invalid_stored_stop_index_falls_back_to_one() {
+        let mut s = settings();
+        s.stop_index = 9;
+        let (m, _) = UiModel::create(s, Backend::Sim, false);
+        assert_eq!(m.stop_index(), 1);
+        assert_eq!(m.stop_offset(), 68.0);
+    }
+
+    #[test]
+    fn length_encoder_updates_display() {
+        let mut m = model();
+        snap_length(&mut m, 100.0);
+        assert!((m.length_mm() - 100.0).abs() < 1e-9);
+        assert_eq!(m.anschlag_text(), "168.0");
+    }
+
+    #[test]
+    fn small_length_jitter_ignored() {
+        let mut m = model();
+        snap_length(&mut m, 100.0);
+        snap_length(&mut m, 100.05);
+        assert!((m.length_mm() - 100.0).abs() < 1e-9);
+        snap_length(&mut m, 100.1);
+        assert!((m.length_mm() - 100.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn manual_stop_position_sets_offset() {
+        let mut m = model();
+        snap_length(&mut m, 100.0);
+        m.select_edit(EditTarget::StopPosition);
+        assert!(!m.view().edit_angle);
+        assert!(keys(&mut m, &["5", "0", "0"]).is_empty());
+        assert_eq!(m.anschlag_text(), "500");
+        assert_eq!(m.soll_text(), "55.9°");
+        assert!(keys(&mut m, &["Enter"]).is_empty());
+        assert!((m.stop_offset() - 400.0).abs() < 1e-9);
+        assert_eq!(m.anschlag_text(), "500.0");
+        // empty input is ignored
+        keys(&mut m, &["Enter"]);
+        assert!((m.stop_offset() - 400.0).abs() < 1e-9);
+        // a stop button restores the stored offset
+        m.select_stop(1);
+        assert_eq!(m.anschlag_text(), "168.0");
+    }
+
+    #[test]
+    fn switching_field_drops_half_typed_input() {
+        let mut m = model();
+        keys(&mut m, &["1", "2"]);
+        m.select_edit(EditTarget::StopPosition);
+        assert_eq!(m.soll_text(), "55.9°");
+        assert_eq!(m.anschlag_text(), "68.0");
+        keys(&mut m, &["7"]);
+        assert_eq!(m.anschlag_text(), "7");
+        m.select_edit(EditTarget::Angle);
+        keys(&mut m, &["3", "Enter"]);
+        assert_eq!(m.set_angle(), 3.0);
+    }
+
+    #[test]
+    fn negative_angle_shown_as_zero() {
+        let mut m = model();
+        m.apply_snapshot(&Snapshot {
+            angle: -100, // -2.5°
+            ..Snapshot::default()
+        });
+        assert_eq!(m.ist_text(), "0.0°");
+        m.apply_snapshot(&Snapshot {
+            angle: 1812,
+            ..Snapshot::default()
+        });
+        assert_eq!(m.ist_text(), "45.3°");
+    }
+
+    #[test]
+    fn start_stop_enabled_by_phase() {
+        let mut m = model();
+        // no snapshot yet: not connected
+        assert!(!m.view().start_enabled);
+        assert!(m.start().is_empty());
+        let idle = Snapshot {
+            link_ok: true,
+            angle_zeroed: true,
+            length_zeroed: true,
+            ..Snapshot::default()
+        };
+        m.apply_snapshot(&idle);
+        let v = m.view();
+        assert!(v.start_enabled);
+        assert!(!v.stop_enabled);
+        assert!(v.status_ok);
+        assert_eq!(m.start(), vec![Effect::Cmd(Cmd::Start)]);
+        m.apply_snapshot(&Snapshot {
+            phase: PhaseKind::MovingUp,
+            relays: Relays::Up,
+            ..idle
+        });
+        let v = m.view();
+        assert!(!v.start_enabled);
+        assert!(v.stop_enabled);
+        assert!(m.start().is_empty());
+        assert_eq!(m.stop(), vec![Effect::Cmd(Cmd::Stop)]);
+        // Stop is always sent, even when the button would be disabled
+        m.apply_snapshot(&idle);
+        assert_eq!(m.stop(), vec![Effect::Cmd(Cmd::Stop)]);
+    }
+
+    #[test]
+    fn banner_for_results_rejections_and_faults() {
+        let mut m = model();
+        m.apply_event(MachineEvent::Finished(BendResult::Done));
+        let v = m.view();
+        assert_eq!(v.banner_kind, BannerKind::Info);
+        assert_eq!(v.banner_text, "Biegung fertig");
+        m.apply_event(MachineEvent::StartRejected(StartError::NotZeroed));
+        let v = m.view();
+        assert_eq!(v.banner_kind, BannerKind::Warning);
+        assert_eq!(v.banner_text, "Start abgelehnt: Winkel nicht genullt");
+        m.apply_event(MachineEvent::Finished(BendResult::Stall));
+        assert_eq!(
+            m.view().banner_text,
+            "Biegung abgebrochen: Biegewange bewegt sich nicht"
+        );
+        m.dismiss_banner();
+        assert_eq!(m.view().banner_kind, BannerKind::None);
+        m.apply_event(MachineEvent::CommandRejected(Cmd::ZeroAngle));
+        assert_eq!(m.view().banner_text, "Befehl abgelehnt: Winkel nullen");
+
+        // a latched fault overrides everything and offers Quittieren
+        m.apply_snapshot(&Snapshot {
+            fault: Some(BendResult::Overtravel),
+            link_ok: true,
+            ..Snapshot::default()
+        });
+        let v = m.view();
+        assert_eq!(v.banner_kind, BannerKind::Error);
+        assert!(v.banner_ack);
+        assert_eq!(
+            v.banner_text,
+            "Störung: Maximalwinkel überschritten – bitte quittieren"
+        );
+        m.dismiss_banner();
+        assert!(m.view().banner_ack);
+        assert_eq!(m.acknowledge(), vec![Effect::Cmd(Cmd::Acknowledge)]);
+        m.apply_snapshot(&Snapshot {
+            link_ok: true,
+            ..Snapshot::default()
+        });
+        assert_eq!(m.view().banner_kind, BannerKind::None);
+    }
+
+    #[test]
+    fn link_down_and_up() {
+        let mut m = UiModel::create(settings(), Backend::Mcu, false).0;
+        m.apply_event(MachineEvent::LinkDown);
+        let v = m.view();
+        assert_eq!(v.banner_kind, BannerKind::Error);
+        assert_eq!(v.banner_text, "Verbindung zur Steuerung getrennt");
+        assert!(!m.should_quit(), "mcu reconnects by itself");
+        m.dismiss_banner();
+        assert_eq!(m.view().banner_kind, BannerKind::Error);
+        m.apply_event(MachineEvent::LinkUp);
+        assert_eq!(m.view().banner_kind, BannerKind::None);
+
+        let mut local = UiModel::create(settings(), Backend::Gpio, false).0;
+        local.apply_event(MachineEvent::LinkUp);
+        assert!(!local.should_quit());
+        local.apply_event(MachineEvent::LinkDown);
+        assert!(local.should_quit());
+    }
+
+    #[test]
+    fn diagnostics_are_kept_and_listed() {
+        let mut m = model();
+        for i in 0..(MAX_MESSAGES + 3) {
+            m.apply_event(MachineEvent::Diagnostic(format!("Meldung {i}")));
+        }
+        assert_eq!(m.messages().count(), MAX_MESSAGES);
+        assert_eq!(m.messages().next(), Some("Meldung 3"));
+        assert_eq!(
+            m.view().banner_text,
+            format!("Meldung {}", MAX_MESSAGES + 2)
+        );
+        m.apply_snapshot(&Snapshot {
+            backend: Some(Backend::Mcu),
+            link_ok: true,
+            firmware: Some((0, 1, 2)),
+            lost_edges_angle: 3,
+            lost_edges_length: 7,
+            max_latency_us: 250,
+            remote_stop: true,
+            relays: Relays::Down,
+            phase: PhaseKind::MovingDown,
+            ..Snapshot::default()
+        });
+        let d = m.view().diag_text;
+        for part in [
+            "Backend: mcu (STM32-Steuerung)",
+            "Verbindung: OK",
+            "Firmware: 0.1.2",
+            "Verlorene Flanken: Winkel 3, Länge 7",
+            "Max. Latenz: 250 µs",
+            "Fern-START: aus  Fern-STOP: aktiv",
+            "Relais: AB",
+            "Phase: fährt zurück",
+            "Meldung 10",
+        ] {
+            assert!(d.contains(part), "{part:?} missing in {d:?}");
+        }
+        assert!(!d.ends_with('\n'));
+    }
+
+    #[test]
+    fn warnings_and_persist_errors_are_shown() {
+        let mut m = model();
+        m.add_warnings(["erste".to_owned(), "zweite".to_owned()]);
+        assert_eq!(m.view().banner_text, "erste");
+        assert_eq!(m.messages().count(), 2);
+        m.set_persist_error(Some("Speichern fehlgeschlagen".to_owned()));
+        let v = m.view();
+        assert!(v.status_text.contains("Speichern fehlgeschlagen"));
+        assert!(!v.status_ok);
+        assert!(
+            v.diag_text
+                .contains("Einstellungen: Speichern fehlgeschlagen")
+        );
+    }
+
+    #[test]
+    fn status_line() {
+        let mut m = model();
+        let v = m.view();
+        assert_eq!(
+            v.status_text,
+            "Steuerung nicht verbunden  |  Winkel nicht genullt  |  Anschlag nicht genullt"
+        );
+        assert!(!v.status_ok);
+        m.apply_snapshot(&Snapshot {
+            link_ok: true,
+            angle_zeroed: true,
+            ..Snapshot::default()
+        });
+        assert_eq!(
+            m.view().status_text,
+            "Steuerung verbunden  |  Winkel genullt  |  Anschlag nicht genullt"
+        );
+    }
+
+    #[test]
+    fn zero_length_redraws_small_changes() {
+        let (mut m, _) = UiModel::create(settings(), Backend::Sim, true);
+        snap_length(&mut m, 0.05);
+        assert!((m.length_mm() - 0.05).abs() < 1e-9);
+        snap_length(&mut m, 0.0);
+        assert!((m.length_mm() - 0.05).abs() < 1e-9, "jitter filter");
+        m.init_confirm();
+        m.init_confirm();
+        snap_length(&mut m, 0.0);
+        assert_eq!(m.length_mm(), 0.0);
+    }
+
+    #[test]
+    fn key_names() {
+        assert_eq!(key_from_name("Enter"), Some(Key::Enter));
+        assert_eq!(key_from_name("7"), Some(Key::Digit(7)));
+        assert_eq!(key_from_name("."), Some(Key::Point));
+        assert_eq!(key_from_name("C"), Some(Key::Clear));
+        assert_eq!(key_from_name("77"), None);
+        assert_eq!(key_from_name(""), None);
+        assert_eq!(key_from_name("x"), None);
+    }
+
+    #[test]
+    fn names() {
+        assert_eq!(cmd_name(&Cmd::Start), "Start");
+        assert_eq!(backend_name(Backend::Sim), "sim (Simulator)");
+        assert_eq!(Page::Settings.code(), 1);
+        assert_eq!(BannerKind::Error.code(), 3);
+    }
+}
