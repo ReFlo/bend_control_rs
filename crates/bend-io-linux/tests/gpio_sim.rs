@@ -16,10 +16,15 @@
 
 use std::time::{Duration, Instant};
 
-use bend_core::Relays;
+use bend_api::{Backend, Machine, MachineParams};
 use bend_core::quad::Line;
+use bend_core::{Relays, Settings};
 use bend_ctl::{Axis, EventKind, InputEvent, Io, RelayKill, WaitUntil, Waker};
-use bend_io_linux::{Bias, IoOptions, LinuxIo, PinConfig, monotonic_us, relays_off_standalone};
+use bend_io_linux::edge::Source;
+use bend_io_linux::{
+    Bias, GpioOptions, IoOptions, LinuxIo, PinConfig, RtConfig, monotonic_us,
+    relays_off_standalone, spawn_gpio_with,
+};
 use gpiosim::{Level, Simpleton};
 
 const OPTS: IoOptions = IoOptions {
@@ -207,4 +212,109 @@ fn busy_lines_and_standalone_switch_off() {
     drop(io);
     relays_off_standalone(&pins).expect("lines free again");
     assert_eq!(sim.get_level(20).unwrap(), Level::Low);
+}
+
+/// Reads until nothing arrives for 100 ms.
+fn drain_all(io: &mut LinuxIo) -> Vec<InputEvent> {
+    let mut all = Vec::new();
+    loop {
+        let e = events(io, 100);
+        if e.is_empty() {
+            return all;
+        }
+        all.extend(e);
+    }
+}
+
+#[test]
+#[ignore = "needs root and the gpio-sim kernel module"]
+fn kernel_fifo_overflow_is_reported_as_gap() {
+    let (sim, pins) = setup();
+    let pins = PinConfig {
+        event_buffer: 16,
+        ..pins
+    };
+    let mut io = LinuxIo::open(&pins, OPTS).expect("open");
+    let _ = drain_all(&mut io);
+    // 40 edges on angle A while nobody reads: the 16-event FIFO overflows.
+    for _ in 0..20 {
+        sim.pullup(15).unwrap();
+        sim.pulldown(15).unwrap();
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let ev = drain_all(&mut io);
+    let st = io.edge_stats();
+    assert!(st.events(Source::Angle) <= 16, "{st:?}");
+    assert!(
+        st.events(Source::Angle) + st.seq_lost(Source::Angle) > 16,
+        "no overflow happened: {st:?}"
+    );
+    assert!(st.gaps(Source::Angle) >= 1, "{st:?}");
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e.kind, EventKind::Encoder { gap: true, .. })),
+        "{ev:?}"
+    );
+}
+
+fn params() -> MachineParams {
+    let kv = [
+        ("offset_0", "68.0"),
+        ("offset_1", "700.0"),
+        ("offset_2", "438.0"),
+        ("offset_3", "1138.0"),
+        ("max_angle", "120"),
+    ];
+    Settings::load(
+        |k| kv.iter().find(|(kk, _)| *kk == k).map(|(_, v)| *v),
+        |_| {},
+    )
+    .expect("valid settings")
+    .machine_params()
+}
+
+fn wait_for(m: &impl Machine, what: &str, f: impl Fn(&bend_api::Snapshot) -> bool) {
+    let start = Instant::now();
+    loop {
+        let s = m.snapshot();
+        if f(&s) {
+            return;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2), "{what}: {s:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[ignore = "needs root and the gpio-sim kernel module"]
+fn control_machine_runs_on_gpio_sim() {
+    let (sim, pins) = setup();
+    let opts = GpioOptions {
+        io: OPTS,
+        rt: RtConfig::NONE,
+        ..GpioOptions::default()
+    };
+    let mut m = spawn_gpio_with(params(), &pins, &opts).expect("spawn");
+    wait_for(&m, "running", |s| s.link_ok);
+    assert_eq!(m.snapshot().backend, Some(Backend::Gpio));
+
+    // One full quadrature cycle forward (A leads B): +4 counts.
+    for (line, up) in [(15, true), (18, true), (15, false), (18, false)] {
+        if up {
+            sim.pullup(line).unwrap();
+        } else {
+            sim.pulldown(line).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    wait_for(&m, "angle +4", |s| s.angle == 4);
+    assert_eq!(m.snapshot().lost_edges_angle, 0);
+
+    sim.pulldown(24).unwrap();
+    wait_for(&m, "remote STOP seen", |s| s.remote_stop);
+
+    m.shutdown();
+    assert!(!m.snapshot().link_ok);
+    assert_eq!(sim.get_level(20).unwrap(), Level::Low);
+    assert_eq!(sim.get_level(21).unwrap(), Level::Low);
 }

@@ -361,7 +361,7 @@ mod tests {
     #[test]
     fn report_mentions_everything() {
         let mut st = ProbeStats::new(&InputLevels::default());
-        for ev in forward(Axis::Length, 0, 8, 0, 1000) {
+        for ev in forward(Axis::Length, 0, 8, 1000, 1000) {
             st.record(&ev, ev.t_us + 5);
         }
         st.record(

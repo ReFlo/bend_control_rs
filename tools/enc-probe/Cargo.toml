@@ -11,6 +11,8 @@ publish = false
 [dependencies]
 bend-core = { workspace = true, features = ["std"] }
 bend-ctl = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
 bend-io-linux = { workspace = true }
 
 [lints]
