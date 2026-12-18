@@ -560,10 +560,10 @@ impl<C: Connector> LinkThread<C> {
         if let Err(e) = send_msg(w, &HostMsg::SetParams(self.params)) {
             return self.write_failed(&e);
         }
-        if let Some(target) = self.target {
-            if let Err(e) = send_msg(w, &HostMsg::SetTarget { target }) {
-                return self.write_failed(&e);
-            }
+        if let Some(target) = self.target
+            && let Err(e) = send_msg(w, &HostMsg::SetTarget { target })
+        {
+            return self.write_failed(&e);
         }
         self.shared.update(|s| s.snap.link_ok = true);
         self.shared.connects.fetch_add(1, Ordering::Relaxed);
