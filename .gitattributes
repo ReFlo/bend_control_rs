@@ -1,3 +1,5 @@
 * text=auto eol=lf
 *.png binary
 *.bin binary
+# Test fixture copied byte-for-byte from the Python version (CRLF line ends).
+crates/bend-config/tests/fixtures/** -text

@@ -16,6 +16,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "bend-config"
+version = "0.1.0"
+dependencies = [
+ "bend-core",
+]
+
+[[package]]
 name = "bend-core"
 version = "0.1.0"
 dependencies = [
