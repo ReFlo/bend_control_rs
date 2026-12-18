@@ -28,8 +28,7 @@ use crate::watchdog::{self, Watchdog};
 /// Runs the application; returns the process exit code.
 pub fn run(cli: &Cli) -> ExitCode {
     let simulate_env = std::env::var(SIMULATE_ENV).ok();
-    let path = cli.config_path();
-    let loaded = ConfigFile::load(&path);
+    let loaded = ConfigFile::load(cli.config_path());
 
     if cli.relays_off {
         // Works even with a broken settings file (then: gpio).

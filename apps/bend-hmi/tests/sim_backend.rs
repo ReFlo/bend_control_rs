@@ -40,7 +40,7 @@ impl Harness {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("Settings.INI");
         std::fs::write(&path, SETTINGS).unwrap();
-        let loaded = ConfigFile::load(&path).unwrap();
+        let loaded = ConfigFile::load(path).unwrap();
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
         let params = loaded.settings.machine_params();
         let (machine, sim) = spawn_sim_with(

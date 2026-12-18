@@ -105,11 +105,11 @@ impl Cli {
     /// Serial port: `--serial-port`, then `serial_port` from the INI file,
     /// then the platform default.
     pub fn serial_port(&self, from_ini: Option<&str>) -> String {
-        self.serial_port
-            .as_deref()
-            .or_else(|| from_ini.map(str::trim).filter(|s| !s.is_empty()))
-            .unwrap_or_else(default_serial_port)
-            .to_owned()
+        let from_ini = from_ini.map(str::trim).filter(|s| !s.is_empty());
+        match (self.serial_port.as_deref(), from_ini) {
+            (Some(port), _) | (None, Some(port)) => port.to_owned(),
+            (None, None) => default_serial_port().to_owned(),
+        }
     }
 }
 
