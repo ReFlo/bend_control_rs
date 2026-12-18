@@ -1,0 +1,161 @@
+name: Release
+
+# Tag v*: build the Raspberry Pi package (.deb, arm64, Raspberry Pi OS
+# trixie) and the STM32 firmware (.elf + .bin, links uart and usb) and attach
+# them to a GitHub release.
+# Manual run (workflow_dispatch): same builds, uploaded as workflow artifacts
+# only, no release.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_DEB_VERSION: 3.8.0
+
+jobs:
+  deb:
+    name: bend-control .deb (arm64, Debian trixie)
+    runs-on: ubuntu-24.04-arm
+    # Native arm64 build against the glibc and libraries of Debian trixie,
+    # the base of Raspberry Pi OS trixie.
+    container: debian:trixie
+    steps:
+      - name: build packages
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config dpkg-dev liblzma-dev \
+            libfontconfig1-dev libxkbcommon-dev libinput-dev libudev-dev \
+            libgbm-dev libdrm-dev libseat-dev
+      - uses: actions/checkout@v4
+      - name: rustup
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: toolchain (rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-deb
+      - name: cargo-deb
+        run: cargo deb --version 2>/dev/null | grep -q "$CARGO_DEB_VERSION" || cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked
+      - name: build bend-control (kms) and enc-probe for the Pi 3B+
+        env:
+          # Cortex-A53 of the Raspberry Pi 3B+ (also runs on Pi 4/5).
+          RUSTFLAGS: -C target-cpu=cortex-a53
+        run: cargo build --release --locked -p bend-hmi -p enc-probe --no-default-features --features bend-hmi/kms
+      - name: package
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            set -- --deb-version "${GITHUB_REF_NAME#v}-1"
+          fi
+          cargo deb -p bend-hmi --no-build "$@"
+          mkdir -p dist
+          cp target/debian/*.deb dist/
+          ls -l dist
+          dpkg-deb --info dist/*.deb
+          dpkg-deb --contents dist/*.deb
+      - name: install, smoke test and purge the package
+        run: |
+          apt-get install -y ./dist/*.deb
+          getent passwd bend
+          test -f /var/lib/bend-control/Settings.INI
+          test "$(stat -c %U /var/lib/bend-control/Settings.INI)" = bend
+          test -x /usr/lib/bend-control/irq-tune.sh
+          test -f /usr/lib/systemd/system/bend-control.service
+          test -f /usr/lib/udev/rules.d/99-bend.rules
+          test -x /usr/share/bend-control/deploy/setup.sh
+          bend-control --version
+          bend-control --help
+          bend-control --config /var/lib/bend-control/Settings.INI --backend sim --relays-off
+          enc-probe --help || true
+          # An upgrade (reinstall) must keep changed settings.
+          echo "set_angle = 42" >> /var/lib/bend-control/Settings.INI
+          apt-get install -y --reinstall ./dist/*.deb
+          grep -q "set_angle = 42" /var/lib/bend-control/Settings.INI
+          dpkg --purge bend-control
+          if getent passwd bend; then echo "user bend not removed"; exit 1; fi
+          test ! -e /var/lib/bend-control
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bend-control-deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  firmware:
+    name: firmware STM32F103 (${{ matrix.link }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        link: [uart, usb]
+    defaults:
+      run:
+        working-directory: firmware/stm32f103
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7m-none-eabi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware/stm32f103
+          key: release-${{ matrix.link }}
+      - name: objcopy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-arm-none-eabi
+      - name: build
+        run: cargo build --release --locked --no-default-features --features ${{ matrix.link }}
+      - name: .elf and .bin
+        run: |
+          elf=target/thumbv7m-none-eabi/release/bend-fw-stm32f103
+          out="$GITHUB_WORKSPACE/dist"
+          name=bend-fw-stm32f103-${{ matrix.link }}
+          mkdir -p "$out"
+          cp "$elf" "$out/$name.elf"
+          arm-none-eabi-objcopy -O binary "$elf" "$out/$name.bin"
+          arm-none-eabi-size "$out/$name.elf"
+          ls -l "$out"
+          # Flash image starts at 0x08000000 and fits into 64 KiB.
+          test "$(stat -c %s "$out/$name.bin")" -le 65536
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware-${{ matrix.link }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: GitHub release
+    if: github.ref_type == 'tag'
+    needs: [deb, firmware]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        working-directory: dist
+        run: |
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          prerelease=
+          case "$GITHUB_REF_NAME" in *-*) prerelease=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "bend-control $GITHUB_REF_NAME" \
+            --generate-notes --verify-tag $prerelease

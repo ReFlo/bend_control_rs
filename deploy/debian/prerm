@@ -1,0 +1,21 @@
+#!/bin/sh
+# prerm of the bend-control package.
+set -e
+
+case "$1" in
+    remove|deconfigure)
+        if [ -d /run/systemd/system ]; then
+            # Stopping runs ExecStopPost (relays off) while the binary is
+            # still installed.
+            systemctl stop bend-control.service >/dev/null 2>&1 || true
+            systemctl disable bend-control.service >/dev/null 2>&1 || true
+        fi
+        ;;
+    upgrade|failed-upgrade)
+        # Keep running across upgrades; postinst tells how to restart.
+        ;;
+    *)
+        ;;
+esac
+
+exit 0

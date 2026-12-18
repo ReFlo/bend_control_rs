@@ -1,0 +1,17 @@
+# udev rules of the bend control. Installed by the .deb to
+# /usr/lib/udev/rules.d/99-bend.rules.
+
+# Variant B, firmware feature "usb": STM32 USB CDC-ACM (VID:PID 16c0:27dd)
+# -> stable name /dev/bend-mcu (serial_port = /dev/bend-mcu in
+# Settings.INI), readable by group dialout, ignored by ModemManager (which
+# would otherwise probe the port with AT commands).
+SUBSYSTEM=="tty", ATTRS{idVendor}=="16c0", ATTRS{idProduct}=="27dd", SYMLINK+="bend-mcu", GROUP="dialout", MODE="0660", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# Variant B, firmware feature "uart": PL011 on GPIO14/15 (with
+# dtoverlay=disable-bt). /dev/ttyAMA0 is the default serial_port; group
+# dialout as for the USB port.
+SUBSYSTEM=="tty", KERNEL=="ttyAMA0", GROUP="dialout", MODE="0660"
+
+# Variant A: GPIO character devices for group gpio (Raspberry Pi OS already
+# ships an equivalent rule; repeated here for other images).
+SUBSYSTEM=="gpio", KERNEL=="gpiochip[0-9]*", GROUP="gpio", MODE="0660"

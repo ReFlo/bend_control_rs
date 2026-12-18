@@ -1,0 +1,58 @@
+#!/bin/sh
+# postinst of the bend-control package.
+set -e
+
+STATE=/var/lib/bend-control
+INI=$STATE/Settings.INI
+DEFAULT_INI=/usr/share/bend-control/Settings.INI
+
+case "$1" in
+    configure)
+        # System user that runs the service.
+        if ! getent passwd bend >/dev/null; then
+            useradd --system --user-group --home-dir "$STATE" --no-create-home \
+                --shell /usr/sbin/nologin --comment "bend-control" bend
+        fi
+        # GPIO (variant A), touch screen, display (KMS/DRM, GPU), serial
+        # port (variant B). Groups missing on this image are skipped.
+        for group in gpio input video render dialout; do
+            if getent group "$group" >/dev/null; then
+                usermod -a -G "$group" bend
+            else
+                echo "bend-control: Gruppe $group fehlt, übersprungen" >&2
+            fi
+        done
+
+        install -d -o bend -g bend -m 0750 "$STATE"
+        # The default settings are copied only if there are none yet, so an
+        # upgrade never overwrites the calibrated stop offsets.
+        if [ ! -e "$INI" ]; then
+            install -o bend -g bend -m 0640 "$DEFAULT_INI" "$INI"
+            echo "bend-control: Standard-Einstellungen nach $INI kopiert"
+        fi
+
+        if command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload-rules >/dev/null 2>&1 || true
+            udevadm trigger --subsystem-match=tty --subsystem-match=gpio >/dev/null 2>&1 || true
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload >/dev/null 2>&1 || true
+            if systemctl is-active --quiet bend-control.service; then
+                # No automatic restart: the machine might be bending.
+                echo "bend-control: neue Version installiert; wirksam nach: sudo systemctl restart bend-control"
+            elif ! systemctl is-enabled --quiet bend-control.service 2>/dev/null; then
+                echo "bend-control: Dienst ist nicht aktiviert. Erst einrichten und in Betrieb nehmen:"
+                echo "  sudo /usr/share/bend-control/deploy/setup.sh"
+                echo "  (README: Installation, Inbetriebnahme), dann: sudo systemctl enable --now bend-control"
+            fi
+        fi
+        ;;
+    abort-upgrade|abort-remove|abort-deconfigure)
+        ;;
+    *)
+        echo "postinst: unbekanntes Argument '$1'" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

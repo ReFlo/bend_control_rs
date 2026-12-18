@@ -1,0 +1,34 @@
+# bend-control: Ergänzung für /boot/firmware/cmdline.txt
+#
+# cmdline.txt besteht aus GENAU EINER Zeile. Die Parameter unten werden an
+# diese Zeile angehängt (setup.sh macht das und ersetzt dabei vorhandene
+# Werte desselben Parameters). Zusätzlich entfernt setup.sh
+# "console=serial0,115200" bzw. "console=ttyAMA0,..." / "console=ttyS0,...":
+# In Variante A ist GPIO15 der Winkel-Encoder, in Variante B ist der UART
+# die Verbindung zum STM32 – eine serielle Konsole stört in beiden Fällen.
+#
+# Zeilen mit "#" sind Kommentare. Abschnittsköpfe "# === ... ===" werden von
+# setup.sh ausgewertet.
+
+# === immer ===
+# Kernel >= 6.6: Ausgänge NICHT auf dem letzten Wert halten, wenn ein
+# Programm die GPIO-Leitungen freigibt oder abstürzt. Zusammen mit den
+# externen Pull-down-Widerständen fallen die Relais dann ab.
+pinctrl_bcm2835.persist_gpio_outputs=n
+# Bildschirm nie abschalten (Bedienfeld).
+consoleblank=0
+# Weniger Ausgaben beim Booten, kein Logo, kein blinkender Cursor.
+quiet
+loglevel=3
+logo.nologo
+vt.global_cursor_default=0
+
+# === optional: Echtzeit (Variante A) ===
+# CPU 3 exklusiv für den Steuer-Thread (bend-io-linux RtConfig: CPU 3,
+# SCHED_FIFO 80): kein Scheduler-Tick, keine RCU-Callbacks, keine
+# Interrupts auf CPU 3. In Variante B bringt das nichts (die Echtzeit
+# läuft auf dem STM32) und kann weggelassen werden.
+isolcpus=3
+nohz_full=3
+rcu_nocbs=3
+irqaffinity=0-2

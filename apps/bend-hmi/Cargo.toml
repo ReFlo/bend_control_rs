@@ -54,3 +54,43 @@ i-slint-backend-testing = { workspace = true }
 
 [lints]
 workspace = true
+
+# Debian package for Raspberry Pi OS (trixie, arm64): `cargo deb -p bend-hmi`
+# after `cargo build --release -p bend-hmi -p enc-probe --no-default-features
+# --features kms` (see .github/workflows/release.yml).
+[package.metadata.deb]
+name = "bend-control"
+maintainer = "ReFlo <ReFlo@users.noreply.github.com>"
+copyright = "ReFlo and contributors"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+Steuerung einer Schwenkbiegemaschine: Bedienoberfläche (Slint, KMS/DRM, \
+Touch), Steuer-Thread für Variante A (Raspberry Pi GPIO) bzw. Anbindung an \
+den STM32F103-Echtzeit-Coprozessor (Variante B), systemd-Dienst mit \
+Watchdog, enc-probe zur Inbetriebnahme der Drehgeber."""
+section = "misc"
+priority = "optional"
+depends = "$auto, passwd"
+features = ["kms"]
+default-features = false
+maintainer-scripts = "../../deploy/debian/"
+assets = [
+    ["target/release/bend-control", "usr/bin/", "755"],
+    ["target/release/enc-probe", "usr/bin/", "755"],
+    ["../../deploy/bend-control.service", "usr/lib/systemd/system/", "644"],
+    ["../../deploy/irq-tune.sh", "usr/lib/bend-control/", "755"],
+    ["../../deploy/99-bend.rules", "usr/lib/udev/rules.d/", "644"],
+    # Copied to /var/lib/bend-control/Settings.INI by postinst if missing
+    # (never overwritten on upgrade).
+    ["../../deploy/Settings.INI", "usr/share/bend-control/", "644"],
+    # Boot configuration and setup script (sudo /usr/share/bend-control/deploy/setup.sh).
+    ["../../deploy/setup.sh", "usr/share/bend-control/deploy/", "755"],
+    ["../../deploy/config.txt.fragment", "usr/share/bend-control/deploy/", "644"],
+    ["../../deploy/cmdline.txt.fragment", "usr/share/bend-control/deploy/", "644"],
+    ["../../deploy/system.conf.d/bend-watchdog.conf", "usr/share/bend-control/deploy/system.conf.d/", "644"],
+    ["../../deploy/99-bend.rules", "usr/share/bend-control/deploy/", "644"],
+    ["../../deploy/bend-control.service", "usr/share/bend-control/deploy/", "644"],
+    ["../../deploy/irq-tune.sh", "usr/share/bend-control/deploy/", "755"],
+    ["../../README.md", "usr/share/doc/bend-control/", "644"],
+    ["../../firmware/stm32f103/README.md", "usr/share/doc/bend-control/firmware-README.md", "644"],
+]

@@ -67,6 +67,24 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
         run: cargo test -p bend-io-linux --test gpio_sim --locked -- --ignored --test-threads=1
 
+  deploy:
+    name: deploy files (shellcheck, setup.sh, systemd, udev)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck -S warning -s sh deploy/*.sh deploy/debian/postinst deploy/debian/prerm deploy/debian/postrm
+      - name: setup.sh and irq-tune.sh against a fake root
+        run: sh deploy/test-deploy.sh
+      - name: systemd-analyze verify bend-control.service
+        run: |
+          sudo install -m 755 /bin/true /usr/bin/bend-control
+          sudo install -D -m 755 deploy/irq-tune.sh /usr/lib/bend-control/irq-tune.sh
+          sudo useradd --system --user-group bend || true
+          sudo systemd-analyze verify deploy/bend-control.service
+      - name: udevadm verify 99-bend.rules
+        run: udevadm verify --resolve-names=never deploy/99-bend.rules
+
   no_std:
     name: no_std core (thumbv7m-none-eabi)
     runs-on: ubuntu-latest

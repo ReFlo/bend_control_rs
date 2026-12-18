@@ -1,0 +1,56 @@
+# bend-control: Ergänzung für /boot/firmware/config.txt (Raspberry Pi OS
+# Lite 64-bit, Raspberry Pi 3B+).
+#
+# setup.sh übernimmt den Abschnitt "gemeinsam" und GENAU EINEN der beiden
+# Variantenabschnitte zwischen die Markierungen
+#   # BEGIN bend-control  /  # END bend-control
+# am Ende von config.txt. Von Hand: "gemeinsam" plus den passenden
+# Variantenabschnitt ans Ende kopieren.
+#
+# Die Abschnittsköpfe "# === ... ===" werden von setup.sh ausgewertet und
+# dürfen nicht umbenannt werden.
+
+# === gemeinsam ===
+[all]
+# KMS/DRM-Grafiktreiber: die Bedienoberfläche (Slint linuxkms) zeichnet
+# direkt auf das Display, ohne X11/Wayland.
+dtoverlay=vc4-kms-v3d
+# Kein Regenbogen-Startbild.
+disable_splash=1
+# Hardware-Watchdog des BCM2835 (/dev/watchdog); systemd füttert ihn
+# (RuntimeWatchdogSec in system.conf.d/bend-watchdog.conf).
+dtparam=watchdog=on
+# Relaisausgänge GPIO20 (AUF) und GPIO21 (AB) schon ab dem Einschalten
+# als Ausgang auf Low ("op,dl") – lange bevor Linux oder bend-control
+# laufen. In Variante B hängen die Relais am STM32; die Zeile schadet dort
+# nicht.
+gpio=20,21=op,dl
+# Fern-START (GPIO23) und Fern-STOPP (GPIO24): Eingang mit Pull-up, aktiv
+# Low (wie hardware.py).
+gpio=23,24=ip,pu
+
+# === Variante A ===
+# Variante A: nur Raspberry Pi. Die Drehgeber hängen direkt am Pi:
+# Winkel GPIO15/GPIO18, Länge GPIO13/GPIO19.
+# GPIO15 ist zugleich UART-RXD. Die serielle Schnittstelle muss deshalb
+# AUS sein (sonst stört der UART/die serielle Konsole den Winkel-Encoder),
+# und "console=serial0,..." darf nicht in cmdline.txt stehen (setup.sh
+# entfernt es).
+enable_uart=0
+# Bluetooth aus und PL011 freigeben, damit kein UART-Treiber GPIO14/15
+# beansprucht.
+dtoverlay=disable-bt
+# Encoder-Eingänge schon beim Booten definiert (Pull-up wie im Programm,
+# PinConfig::encoder_bias).
+gpio=13,15,18,19=ip,pu
+
+# === Variante B ===
+# Variante B: Raspberry Pi + STM32F103 ("Blue Pill"). Die Encoder, Relais
+# und Fern-START/-STOPP hängen am STM32. Mit der Firmware-Variante "uart"
+# ist der Pi über GPIO14 (TXD, Pin 8) / GPIO15 (RXD, Pin 10) mit
+# PA3/PA2 des STM32 verbunden: 921600 Bd auf /dev/ttyAMA0.
+# Mit der Firmware-Variante "usb" werden diese beiden Zeilen nicht
+# gebraucht (Gerät /dev/bend-mcu, siehe 99-bend.rules), schaden aber nicht.
+enable_uart=1
+# PL011 (ttyAMA0, stabiler Takt) auf GPIO14/15, Bluetooth aus.
+dtoverlay=disable-bt

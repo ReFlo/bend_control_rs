@@ -1,0 +1,70 @@
+# systemd unit of the bend control (operator application `bend-control`).
+# Installed by the .deb to /usr/lib/systemd/system/bend-control.service.
+# Not enabled automatically: commission first (README, "Inbetriebnahme"),
+# then `sudo systemctl enable --now bend-control`.
+
+[Unit]
+Description=Steuerung Schwenkbiegemaschine (bend-control)
+Documentation=https://github.com/ReFlo/bend_control_rs
+After=systemd-user-sessions.service
+# The GUI owns the display (KMS/DRM) and the touch screen: no login prompt
+# on the first console.
+Conflicts=getty@tty1.service
+After=getty@tty1.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# READY=1 at the first GUI tick (after the machine backend is running);
+# WATCHDOG=1 only while the control loop's snapshot advances.
+Type=notify
+NotifyAccess=main
+WatchdogSec=1s
+Restart=on-failure
+RestartSec=2s
+TimeoutStartSec=30s
+TimeoutStopSec=5s
+# Watchdog timeout: SIGABRT, and if the process cannot even handle that
+# (frozen, SIGSTOP) SIGKILL after 1 s; ExecStopPost then switches off.
+TimeoutAbortSec=1s
+
+User=bend
+Group=bend
+# Groups gpio, input, video, render, dialout come from the user account
+# (created by the .deb postinst).
+StateDirectory=bend-control
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/bend-control
+
+Environment=SLINT_BACKEND=linuxkms-femtovg
+# Fallback without OpenGL: SLINT_BACKEND=linuxkms-software
+# (systemctl edit bend-control).
+
+ExecStart=/usr/bin/bend-control --config /var/lib/bend-control/Settings.INI
+
+# Variant A: raise the GPIO edge IRQ threads to SCHED_FIFO 90. These
+# kernel threads only exist once bend-control has requested its lines, so
+# this runs after READY=1 (ExecStartPost, not ExecStartPre). "+" = as root,
+# "-" = a failure does not stop the service (variant B has no such threads).
+ExecStartPost=-+/usr/lib/bend-control/irq-tune.sh
+
+# Whatever happened (normal stop, crash, watchdog kill, kill -9): switch the
+# relays off once more, as root, through an independent GPIO request.
+ExecStopPost=+/usr/bin/bend-control --config /var/lib/bend-control/Settings.INI --relays-off
+
+# Real-time setup of the control thread (SCHED_FIFO 80 on CPU 3,
+# mlockall): allowed without root.
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+AmbientCapabilities=CAP_SYS_NICE CAP_IPC_LOCK
+CapabilityBoundingSet=CAP_SYS_NICE CAP_IPC_LOCK
+
+# Moderate hardening that keeps /dev/gpiochip*, /dev/dri, /dev/input and
+# the serial ports reachable.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
