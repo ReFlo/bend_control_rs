@@ -16,7 +16,7 @@ component ImageButton inherits Rectangle {
     callback clicked();
 
     background: root.selected ? #ff0000 : #ffffff;
-    accessible-role: button;
+    accessible-role: AccessibleRole.button;
     accessible-label: root.label;
     accessible-action-default => {
         if (root.enabled) {
@@ -56,7 +56,7 @@ component TextButton inherits Rectangle {
     background: root.active ? root.active-color : (touch.pressed ? root.base.darker(0.2) : root.base);
     border-radius: 4px;
     opacity: root.enabled ? 1.0 : 0.4;
-    accessible-role: button;
+    accessible-role: AccessibleRole.button;
     accessible-label: root.text;
     accessible-action-default => {
         if (root.enabled) {
@@ -90,7 +90,7 @@ component ValueBox inherits Rectangle {
     in property <string> text;
     in property <string> label;
     background: #c4c4c4;
-    accessible-role: text;
+    accessible-role: AccessibleRole.text;
     accessible-label: root.label;
     accessible-value: root.text;
 
@@ -492,7 +492,7 @@ export component AppWindow inherits Window {
                 color: #000000;
                 vertical-alignment: center;
                 overflow: elide;
-                accessible-role: text;
+                accessible-role: AccessibleRole.text;
                 accessible-label: "Meldung";
                 accessible-value: root.banner-text;
             }
@@ -530,7 +530,7 @@ export component AppWindow inherits Window {
             color: root.status-ok ? #2e7d32 : #c62828;
             vertical-alignment: center;
             overflow: elide;
-            accessible-role: text;
+            accessible-role: AccessibleRole.text;
             accessible-label: "Status";
             accessible-value: root.status-text;
         }
@@ -633,7 +633,7 @@ export component AppWindow inherits Window {
                 color: #000000;
                 wrap: word-wrap;
                 vertical-alignment: top;
-                accessible-role: text;
+                accessible-role: AccessibleRole.text;
                 accessible-label: "Diagnose";
                 accessible-value: root.diag-text;
             }
@@ -660,7 +660,7 @@ export component AppWindow inherits Window {
             wrap: word-wrap;
             horizontal-alignment: center;
             vertical-alignment: center;
-            accessible-role: text;
+            accessible-role: AccessibleRole.text;
             accessible-label: "Nullstellung";
             accessible-value: root.init-text;
         }
@@ -703,7 +703,7 @@ export component AppWindow inherits Window {
                 font-size: 17px;
                 color: #000000;
                 wrap: word-wrap;
-                accessible-role: text;
+                accessible-role: AccessibleRole.text;
                 accessible-label: "Simulatorstatus";
                 accessible-value: root.sim-status;
             }
