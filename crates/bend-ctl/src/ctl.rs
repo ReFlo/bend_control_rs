@@ -239,6 +239,8 @@ pub struct ControlLoop<I: Io> {
     length: QuadDecoder,
     angle_gaps: u32,
     length_gaps: u32,
+    angle_invert: bool,
+    length_invert: bool,
     length_zeroed: bool,
     target: i64,
     config: CtlConfig,
@@ -283,6 +285,8 @@ impl<I: Io> ControlLoop<I> {
             length,
             angle_gaps: 0,
             length_gaps: 0,
+            angle_invert: params.angle_invert,
+            length_invert: params.length_invert,
             length_zeroed: false,
             target: 0,
             config,
@@ -526,37 +530,54 @@ impl<I: Io> ControlLoop<I> {
             Cmd::SetParams(p) => {
                 let ok = self.seq.set_params(p.seq);
                 if ok {
+                    self.angle_invert = p.angle_invert;
+                    self.length_invert = p.length_invert;
                     self.angle.set_inverted(p.angle_invert);
                     self.length.set_inverted(p.length_invert);
                 }
                 ok
             }
-            Cmd::ZeroAngle => {
-                if moving {
-                    false
-                } else {
-                    self.angle.set_count(0);
-                    self.angle.reset_illegal();
-                    self.angle_gaps = 0;
-                    self.seq.set_zeroed(true)
-                }
-            }
+            Cmd::ZeroAngle => !moving && self.rezero(Axis::Angle) && self.seq.set_zeroed(true),
             Cmd::ZeroLength => {
-                if moving {
-                    false
-                } else {
-                    self.length.set_count(0);
-                    self.length.reset_illegal();
-                    self.length_gaps = 0;
+                let ok = !moving && self.rezero(Axis::Length);
+                if ok {
                     self.length_zeroed = true;
-                    true
                 }
+                ok
             }
             Cmd::Acknowledge => self.seq.acknowledge(),
         };
         if !accepted {
             self.emit(CtlEvent::CommandRejected(cmd));
         }
+    }
+
+    /// Zeroes an axis: count 0, loss counters 0, and the decoder is
+    /// re-synchronised to the current line levels (after lost edges its
+    /// idea of the line state may be wrong, which would otherwise be
+    /// reported as a new loss at the next edge).
+    fn rezero(&mut self, axis: Axis) -> bool {
+        let levels = match self.io.read_levels() {
+            Ok(l) => l,
+            Err(e) => {
+                self.emit(CtlEvent::Io(e));
+                return false;
+            }
+        };
+        self.apply_levels(levels);
+        match axis {
+            Axis::Angle => {
+                self.angle = QuadDecoder::new(levels.angle.0, levels.angle.1);
+                self.angle.set_inverted(self.angle_invert);
+                self.angle_gaps = 0;
+            }
+            Axis::Length => {
+                self.length = QuadDecoder::new(levels.length.0, levels.length.1);
+                self.length.set_inverted(self.length_invert);
+                self.length_gaps = 0;
+            }
+        }
+        true
     }
 
     fn do_start(&mut self, now: u64) {

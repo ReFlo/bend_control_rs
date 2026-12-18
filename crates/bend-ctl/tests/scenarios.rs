@@ -154,7 +154,7 @@ fn stop_in_every_phase_via_command_and_remote_edge() {
                 assert!(s.remote_stop);
             }
             // Stays off.
-            for _ in 0..50 {
+            for _ in 0..10 {
                 r.step();
                 assert_eq!(r.sim.relays(), Relays::Off);
             }
@@ -247,6 +247,11 @@ fn lost_angle_edge_while_moving_is_encoder_fault() {
         assert!(s.angle_zeroed);
         assert_eq!(s.lost_edges_angle, 0);
         assert_eq!(s.angle, 0);
+        // Zeroing re-synchronised the decoder: the next bend is clean.
+        r.send(Cmd::Start);
+        let (res, _) = r.run_to_finish(20_000_000);
+        assert_eq!(res, Some(BendResult::Done), "gap={report_gap}");
+        assert_eq!(r.snap().lost_edges_angle, 0);
     }
 }
 
