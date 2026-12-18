@@ -25,7 +25,8 @@ pub fn on_rx_bytes(reader: &mut FrameReader, bytes: &[u8]) {
     }
 }
 
-/// Counts a receive error reported by the transport.
+/// Counts a receive error reported by the UART (framing, noise, overrun).
+#[cfg(feature = "uart")]
 pub fn on_rx_error() {
     critical_section::with(|cs| {
         let _ = control::with(cs, |c| c.rx_error());

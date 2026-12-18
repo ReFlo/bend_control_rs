@@ -144,7 +144,7 @@ async fn main(spawner: Spawner) {
         let link_up = link_started
             && critical_section::with(|cs| control::with(cs, |c| c.link_up())).unwrap_or(false);
         let half_period = if link_up { 25 } else { 5 };
-        if periods % half_period == 0 {
+        if periods.is_multiple_of(half_period) {
             led.toggle();
         }
     }
