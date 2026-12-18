@@ -40,6 +40,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bend-mcu"
+version = "0.1.0"
+dependencies = [
+ "bend-core",
+ "bend-proto",
+]
+
+[[package]]
 name = "bend-proto"
 version = "0.1.0"
 dependencies = [

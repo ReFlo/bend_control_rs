@@ -1,0 +1,15 @@
+[package]
+name = "bend-mcu"
+description = "Hardware-independent control logic of the STM32 co-processor (variant B): link supervision, remote start debounce, command dispatch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bend-core = { workspace = true }
+bend-proto = { workspace = true }
+
+[lints]
+workspace = true

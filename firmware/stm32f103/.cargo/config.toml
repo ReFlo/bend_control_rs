@@ -1,0 +1,6 @@
+[build]
+target = "thumbv7m-none-eabi"
+
+[target.thumbv7m-none-eabi]
+# Flash and run with an ST-Link: `cargo run --release`
+runner = "probe-rs run --chip STM32F103C8"

@@ -4,6 +4,7 @@ members = [
     "crates/bend-core",
     "crates/bend-proto",
     "crates/bend-api",
+    "crates/bend-mcu",
     "crates/bend-config",
     "crates/bend-ctl",
 ]

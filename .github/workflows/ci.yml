@@ -48,4 +48,45 @@ jobs:
         with:
           targets: thumbv7m-none-eabi
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build -p bend-core -p bend-proto --no-default-features --target thumbv7m-none-eabi --locked
+      - run: cargo build -p bend-core -p bend-proto -p bend-mcu --no-default-features --target thumbv7m-none-eabi --locked
+
+  firmware:
+    name: firmware STM32F103 (${{ matrix.link }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        link: [uart, usb]
+    defaults:
+      run:
+        working-directory: firmware/stm32f103
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: thumbv7m-none-eabi
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: firmware/stm32f103
+          key: ${{ matrix.link }}
+      - name: arm-none-eabi-size
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-arm-none-eabi
+      - name: rustfmt
+        run: cargo fmt --check
+      - name: clippy
+        run: cargo clippy --release --locked --no-default-features --features ${{ matrix.link }} -- -D warnings
+      - name: build
+        run: cargo build --release --locked --no-default-features --features ${{ matrix.link }}
+      - name: size (64 KiB flash, 20 KiB RAM)
+        run: |
+          elf=target/thumbv7m-none-eabi/release/bend-fw-stm32f103
+          arm-none-eabi-size -A "$elf"
+          read -r text data bss _ < <(arm-none-eabi-size -B "$elf" | tail -n 1)
+          flash=$((text + data))
+          ram=$((data + bss))
+          echo "firmware (${{ matrix.link }}): flash $flash / 65536 bytes, static RAM $ram / 20480 bytes" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$flash" -le 65536
+          test "$ram" -le 20480
