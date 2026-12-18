@@ -8,6 +8,8 @@ members = [
     "crates/bend-config",
     "crates/bend-ctl",
     "crates/bend-link",
+    "crates/bend-io-linux",
+    "tools/enc-probe",
 ]
 # The STM32 firmware is built for thumbv7m-none-eabi with its own profile.
 exclude = ["firmware/stm32f103"]
@@ -27,6 +29,13 @@ bend-config = { path = "crates/bend-config" }
 bend-ctl = { path = "crates/bend-ctl" }
 bend-link = { path = "crates/bend-link" }
 rtrb = "0.4.1"
+bend-io-linux = { path = "crates/bend-io-linux" }
+# Linux GPIO character device (variant A); only used under cfg(target_os = "linux").
+gpiocdev = "0.8.0"
+gpiocdev-uapi = "0.7.0"
+gpiosim = "0.4.2"
+nix = { version = "0.32.0", features = ["event", "fs", "mman", "process", "sched", "signal", "time"] }
+libc = "0.2.186"
 serde = { version = "1", default-features = false, features = ["derive"] }
 postcard = { version = "1", default-features = false }
 proptest = "1"

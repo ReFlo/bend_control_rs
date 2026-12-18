@@ -39,6 +39,31 @@ jobs:
       - name: test
         run: cargo test --workspace --locked
 
+  gpio-sim:
+    name: gpio-sim integration (bend-io-linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: load the gpio-sim kernel module
+        id: sim
+        run: |
+          if sudo modprobe gpio-sim 2>/dev/null \
+             || { sudo apt-get update \
+                  && sudo apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" \
+                  && sudo modprobe gpio-sim; }; then
+            mountpoint -q /sys/kernel/config || sudo mount -t configfs none /sys/kernel/config
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::gpio-sim is not available for kernel $(uname -r); integration tests skipped"
+          fi
+      - name: integration tests (as root, real gpio-cdev uAPI)
+        if: steps.sim.outputs.ok == 'true'
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
+        run: cargo test -p bend-io-linux --test gpio_sim --locked -- --ignored --test-threads=1
+
   no_std:
     name: no_std core (thumbv7m-none-eabi)
     runs-on: ubuntu-latest

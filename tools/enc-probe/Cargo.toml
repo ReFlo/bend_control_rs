@@ -1,0 +1,17 @@
+[package]
+name = "enc-probe"
+description = "Commissioning tool: measures edge rate, lost edges and event latency of both encoders on the Raspberry Pi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+bend-core = { workspace = true, features = ["std"] }
+bend-ctl = { workspace = true }
+bend-io-linux = { workspace = true }
+
+[lints]
+workspace = true

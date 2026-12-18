@@ -1,0 +1,25 @@
+[package]
+name = "bend-io-linux"
+description = "Raspberry Pi GPIO backend (variant A) of the bend control: gpio-cdev relays, remote inputs and encoder edges, epoll reactor, real-time setup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bend-core = { workspace = true, features = ["std"] }
+bend-api = { workspace = true }
+bend-ctl = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpiocdev = { workspace = true }
+gpiocdev-uapi = { workspace = true }
+nix = { workspace = true }
+libc = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpiosim = { workspace = true }
+
+[lints]
+workspace = true
