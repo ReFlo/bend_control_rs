@@ -77,7 +77,14 @@ pub enum HostMsg {
     },
     /// Machine parameters. Refused by the MCU while a bend runs.
     SetParams(LinkParams),
-    /// Start a bend to `target` x4 counts.
+    /// Sets the target used by the remote start input (and by
+    /// [`HostMsg::Start`] if it carries the same value). Sent whenever the
+    /// operator enters a new target angle.
+    SetTarget {
+        /// Target angle in x4 counts.
+        target: i64,
+    },
+    /// Start a bend to `target` x4 counts (also becomes the stored target).
     Start {
         /// Target angle in x4 counts.
         target: i64,
@@ -319,6 +326,7 @@ mod tests {
             },
             HostMsg::Heartbeat { seq: 1 },
             HostMsg::SetParams(params()),
+            HostMsg::SetTarget { target: 2236 },
             HostMsg::Start { target: 3600 },
             HostMsg::Stop,
             HostMsg::ZeroAngle,
