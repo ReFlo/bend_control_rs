@@ -14,6 +14,25 @@
 //! number is not the expected successor is reported with `gap = true`
 //! (encoders) – the control loop treats that as a lost edge.
 //!
+//! # Reordered A/B edges (known limit of variant A)
+//!
+//! On the Raspberry Pi all encoder lines are in GPIO bank 0. If an edge on
+//! B and then one on A are both pending before the bank interrupt handler
+//! runs, the kernel dispatches them by bit number (lowest GPIO first), so
+//! the two events get request sequence numbers and timestamps in the
+//! *wrong* order, and each IRQ thread reads a correct level for its own
+//! line. The toggle model accepts both events, the sequence numbers have
+//! no gap – and the count is off by 4 without any error. This cannot be
+//! detected reliably. As a heuristic, two consecutive events of one
+//! request on *different* lines whose kernel timestamps are less than
+//! [`PinConfig::encoder_reorder_window_ns`] apart (or go backwards) come
+//! from the same interrupt dispatch, their order is unknown, and the
+//! second one is reported with `gap = true` (angle: encoder fault, length:
+//! no longer zeroed). Real A/B edges at full speed are much further apart
+//! (length stop at 80 000 edges/s: 12.5 µs). Counted separately in
+//! [`EdgeStats::reordered`]. Variant B (hardware counters) does not have
+//! this limit.
+//!
 //! The remote inputs live in a request of their own. A gap there means a
 //! START or STOP edge may have been dropped; because a lost STOP must never
 //! be ignored, the mapper then inserts a synthetic
@@ -103,6 +122,10 @@ pub struct EdgeStats {
     pub seq_lost: [u64; 3],
     /// Events received with a gap flag, per [`Source`].
     pub gaps: [u64; 3],
+    /// Encoder events that followed an event on the other line of the
+    /// same request within the reorder window (order ambiguous, reported
+    /// as a gap as well), per [`Source`].
+    pub reordered: [u64; 3],
 }
 
 impl EdgeStats {
@@ -116,9 +139,16 @@ impl EdgeStats {
         self.seq_lost[source.index()]
     }
 
-    /// Number of gaps (events that arrived after at least one lost event).
+    /// Number of gaps (events that arrived after at least one lost event,
+    /// or whose order relative to the previous one is ambiguous).
     pub fn gaps(&self, source: Source) -> u64 {
         self.gaps[source.index()]
+    }
+
+    /// Encoder events of `source` whose order relative to the previous
+    /// event (other line, within the reorder window) is ambiguous.
+    pub fn reordered(&self, source: Source) -> u64 {
+        self.reordered[source.index()]
     }
 }
 
@@ -137,6 +167,10 @@ pub struct EdgeMapper {
     remote_active_low: bool,
     request_seq: [SeqTracker; 3],
     line_seq: [SeqTracker; 6],
+    /// Per encoder request (angle, length): line index and kernel
+    /// timestamp of the previous event.
+    last_encoder: [Option<(usize, u64)>; 2],
+    reorder_window_ns: u64,
     stats: EdgeStats,
 }
 
@@ -155,6 +189,8 @@ impl EdgeMapper {
             remote_active_low: pins.remote_active_low,
             request_seq: [SeqTracker::new(); 3],
             line_seq: [SeqTracker::new(); 6],
+            last_encoder: [None; 2],
+            reorder_window_ns: u64::from(pins.encoder_reorder_window_ns),
             stats: EdgeStats::default(),
         }
     }
@@ -187,7 +223,19 @@ impl EdgeMapper {
         // A dropped event leaves a gap in the request sequence at once and in
         // its line's sequence at that line's next event; either is a gap.
         // The request-wide numbers count every lost event exactly once.
-        let gap = request_lost != 0 || line_lost != 0;
+        let seq_gap = request_lost != 0 || line_lost != 0;
+        let reordered = match (source, line) {
+            (Source::Angle | Source::Length, Some(i)) => {
+                let prev = self.last_encoder[si].replace((i, raw.timestamp_ns));
+                matches!(prev, Some((pl, pt))
+                    if pl != i && raw.timestamp_ns.saturating_sub(pt) < self.reorder_window_ns)
+            }
+            _ => false,
+        };
+        if reordered {
+            self.stats.reordered[si] = self.stats.reordered[si].saturating_add(1);
+        }
+        let gap = seq_gap || reordered;
         if gap {
             self.stats.seq_lost[si] =
                 self.stats.seq_lost[si].saturating_add(u64::from(request_lost));
@@ -405,6 +453,60 @@ mod tests {
         let kinds: Vec<_> = v.iter().map(|e| e.kind).collect();
         assert_eq!(kinds, [EventKind::RemoteStop]);
         assert_eq!(m.stats().gaps(Source::Remote), 2);
+    }
+
+    #[test]
+    fn near_simultaneous_a_b_events_are_ambiguous() {
+        let mut m = EdgeMapper::new(&PinConfig::default());
+        // Length A then B only 1 µs apart: same bank IRQ dispatch, the
+        // real order is unknown.
+        let v = collect(&mut m, Source::Length, raw(13, true, 1_000_000, 1, 1));
+        assert_eq!(v[0].kind, enc(Axis::Length, Line::A, true, false));
+        let v = collect(&mut m, Source::Length, raw(19, true, 1_001_000, 2, 1));
+        assert_eq!(v[0].kind, enc(Axis::Length, Line::B, true, true));
+        assert_eq!(m.stats().reordered(Source::Length), 1);
+        assert_eq!(m.stats().gaps(Source::Length), 1);
+        assert_eq!(m.stats().seq_lost(Source::Length), 0);
+        // 30 µs apart: a real quadrature step.
+        let v = collect(&mut m, Source::Length, raw(13, false, 1_031_000, 3, 2));
+        assert_eq!(v[0].kind, enc(Axis::Length, Line::A, false, false));
+        // Timestamps going backwards are ambiguous as well.
+        let v = collect(&mut m, Source::Length, raw(19, false, 1_030_000, 4, 2));
+        assert_eq!(v[0].kind, enc(Axis::Length, Line::B, false, true));
+        assert_eq!(m.stats().reordered(Source::Length), 2);
+        // The angle request is tracked on its own.
+        let v = collect(&mut m, Source::Angle, raw(15, true, 1_030_500, 1, 1));
+        assert_eq!(v[0].kind, enc(Axis::Angle, Line::A, true, false));
+        assert_eq!(m.stats().reordered(Source::Angle), 0);
+    }
+
+    #[test]
+    fn same_line_events_close_together_are_not_ambiguous() {
+        let mut m = EdgeMapper::new(&PinConfig::default());
+        collect(&mut m, Source::Angle, raw(15, true, 1_000_000, 1, 1));
+        let v = collect(&mut m, Source::Angle, raw(15, false, 1_000_500, 2, 2));
+        assert_eq!(v[0].kind, enc(Axis::Angle, Line::A, false, false));
+        assert_eq!(m.stats().reordered(Source::Angle), 0);
+    }
+
+    #[test]
+    fn reorder_window_is_configurable_and_can_be_disabled() {
+        let p = PinConfig {
+            encoder_reorder_window_ns: 0,
+            ..PinConfig::default()
+        };
+        let mut m = EdgeMapper::new(&p);
+        collect(&mut m, Source::Angle, raw(15, true, 1_000_000, 1, 1));
+        let v = collect(&mut m, Source::Angle, raw(18, true, 1_000_000, 2, 1));
+        assert_eq!(v[0].kind, enc(Axis::Angle, Line::B, true, false));
+        let p = PinConfig {
+            encoder_reorder_window_ns: 50_000,
+            ..PinConfig::default()
+        };
+        let mut m = EdgeMapper::new(&p);
+        collect(&mut m, Source::Angle, raw(15, true, 1_000_000, 1, 1));
+        let v = collect(&mut m, Source::Angle, raw(18, true, 1_030_000, 2, 1));
+        assert_eq!(v[0].kind, enc(Axis::Angle, Line::B, true, true));
     }
 
     #[test]

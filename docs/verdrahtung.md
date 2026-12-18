@@ -117,7 +117,8 @@ Die Taster-Pins der alten Drehgeber (`sw_gpio` 14 und 26 in `hardware.py`) werde
    * **RS-422-Encoder (A/A̅, B/B̅):** Leitungsempfänger, z. B. AM26LV32 mit 3,3 V.
 5. **Grenze von Variante A:**
    * Der Pi verliert bei schneller Handbewegung am Längenanschlag Flanken (bis ≈ 80 000 Flanken/s).
-   * bend-control **erkennt** das, verhindert es aber nicht: Achse wird „nicht genullt“, laufende Biegung bricht mit „Encoderfehler“ ab.
+   * bend-control **erkennt** das in aller Regel, verhindert es aber nicht: Achse wird „nicht genullt“, laufende Biegung bricht mit „Encoderfehler“ ab.
+   * Bekannte Lücke: Eine B- und eine A-Flanke, die der Kernel im selben GPIO-Interrupt bearbeitet, meldet er in GPIO-Nummern-Reihenfolge statt in zeitlicher Reihenfolge; der Zähler wäre dann ohne Fehlermeldung um 4 falsch. Zwei Flanken auf verschiedenen Leitungen mit weniger als 4 µs Abstand der Kernel-Zeitstempel werden deshalb ebenfalls als Verlust gewertet (Heuristik, deckt den Fall nur teilweise ab). Auch deshalb ist Variante B das Produktionsziel.
    * Messen lässt sich das mit `enc-probe`.
 6. **Leitungen:**
    * Encoderleitungen geschirmt und paarweise verdrillt verlegen, getrennt von Motor- und Netzleitungen.
@@ -233,5 +234,6 @@ Die Timer-Eingangsfilter unterdrücken Impulse kürzer als ≈ 0,9 µs.
 * [ ] Pull-downs gemessen: Relais-Eingang ≈ 0 V, solange die Steuerung nicht schaltet.
 * [ ] Encoder: Handbewegung zeigt richtige Richtung und plausiblen Wert. Variante A: `enc-probe` meldet keine illegalen Übergänge bei normaler Geschwindigkeit.
 * [ ] Fern-STOPP schaltet sofort ab, auch während START gehalten wird.
+* [ ] Solange Fern-STOPP gedrückt ist, startet weder START in der Oberfläche noch Fern-START eine Biegung (auch nicht, wenn STOPP schon beim Einschalten gedrückt ist).
 * [ ] Variante B: Pi-Verbindung trennen. Der STM32 schaltet die Relais nach ≤ 200 ms ab und meldet „Verbindung verloren“.
 * [ ] Erste Biegungen mit kleinem `max_angle` und kontrollierter Kalibrierung.

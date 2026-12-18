@@ -11,7 +11,8 @@
 //!   B = GPIO19): both-edge events with `CLOCK_MONOTONIC` timestamps and a
 //!   kernel event buffer of 1024 events, one request per encoder so a flood
 //!   of length edges cannot push angle or STOP events out of a shared FIFO.
-//!   Sequence number gaps are reported as lost edges ([`edge`]).
+//!   Sequence number gaps, and A/B events too close together to know
+//!   their order, are reported as lost edges ([`edge`]).
 //! * An `epoll` reactor over the line request fds, a `timerfd` for the next
 //!   deadline, an `eventfd` for command wakeups and a `signalfd` for
 //!   SIGTERM / SIGINT (→ [`bend_ctl::EventKind::Shutdown`]).

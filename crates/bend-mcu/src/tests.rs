@@ -331,12 +331,54 @@ fn remote_stop_edge_and_level() {
     assert_eq!(r.events(), [McuMsg::Finished(BendResult::Stopped)]);
     assert!(r.c.status(r.now).remote_stop);
 
-    // Start while STOP is held: stopped before the relays switch on.
+    // Start while STOP is held: refused before the relays switch on.
     assert_eq!(r.msg(HostMsg::Start { target: 2000 }), Relays::Off);
-    assert_eq!(r.events(), [McuMsg::Finished(BendResult::Stopped)]);
+    assert_eq!(r.events(), [McuMsg::StartRejected(StartError::StopActive)]);
+    assert!(!r.c.sequencer().phase().is_active());
     r.inputs.remote_stop = false;
     r.tick();
     assert_eq!(r.msg(HostMsg::Start { target: 2000 }), Relays::Up);
+}
+
+#[test]
+fn remote_start_refused_while_stop_held() {
+    let mut r = Rig::new();
+    r.ready();
+    r.msg(HostMsg::SetTarget { target: 1500 });
+    r.inputs.remote_stop = true;
+    r.ticks(5);
+    r.inputs.remote_start = true;
+    assert_eq!(r.ticks(10), Relays::Off);
+    assert_eq!(r.events(), [McuMsg::StartRejected(StartError::StopActive)]);
+    assert!(!r.c.sequencer().phase().is_active());
+}
+
+#[test]
+fn restart_after_stop_in_down_movement_waits_for_reverse_deadtime() {
+    let mut r = Rig::new();
+    r.ready();
+    r.msg(HostMsg::Start { target: 500 });
+    assert!(r.run_machine(30_000, |r| r.c.relays() == Relays::Down));
+    r.drive(5);
+    assert_eq!(r.msg(HostMsg::Stop), Relays::Off);
+    assert_eq!(r.events(), [McuMsg::Finished(BendResult::Stopped)]);
+    let t_off = r.now;
+    // Immediate restart: accepted, but UP stays off for the dead time.
+    assert_eq!(r.msg(HostMsg::Start { target: 500 }), Relays::Off);
+    assert!(r.c.sequencer().phase().is_active());
+    let mut t_up = None;
+    for _ in 0..2_000 {
+        if r.tick() == Relays::Up {
+            t_up = Some(r.now);
+            break;
+        }
+    }
+    let dt = t_up.expect("UP after the dead time") - t_off;
+    assert!(
+        (50_000..=50_000 + TICK_US).contains(&dt),
+        "UP after {dt} µs"
+    );
+    assert!(r.events().is_empty());
 }
 
 #[test]

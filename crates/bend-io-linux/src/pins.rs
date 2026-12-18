@@ -15,6 +15,12 @@ pub const DEFAULT_CHIP: &str = "/dev/gpiochip0";
 /// (`GPIO_V2_LINES_MAX * 16` in the kernel).
 pub const MAX_EVENT_BUFFER: u32 = 1024;
 
+/// Default of [`PinConfig::encoder_reorder_window_ns`]: above the expected
+/// spread of timestamps within one bank interrupt dispatch (around a
+/// microsecond; to be confirmed with `enc-probe` on the Pi) and well below
+/// the A/B spacing at the fastest hand movement (12.5 µs).
+pub const DEFAULT_REORDER_WINDOW_NS: u32 = 4_000;
+
 /// Bias (internal pull resistor) of the encoder inputs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Bias {
@@ -60,6 +66,12 @@ pub struct PinConfig {
     pub encoder_bias: Bias,
     /// Kernel edge event buffer per line request (1..=1024 events).
     pub event_buffer: u32,
+    /// Two consecutive encoder events on different lines of one axis
+    /// closer together than this (ns) have an ambiguous order (same bank
+    /// interrupt dispatch, see [`crate::edge`]) and are reported as a lost
+    /// edge. Must stay below the smallest real A/B edge spacing (length
+    /// stop at 80 000 edges/s: 12 500 ns). `0` disables the check.
+    pub encoder_reorder_window_ns: u32,
 }
 
 impl Default for PinConfig {
@@ -78,6 +90,7 @@ impl Default for PinConfig {
             length_b: 19,
             encoder_bias: Bias::PullUp,
             event_buffer: MAX_EVENT_BUFFER,
+            encoder_reorder_window_ns: DEFAULT_REORDER_WINDOW_NS,
         }
     }
 }
@@ -264,6 +277,7 @@ mod tests {
         assert_eq!((p.length_a, p.length_b), (13, 19));
         assert!(p.remote_active_low);
         assert_eq!(p.event_buffer, 1024);
+        assert_eq!(p.encoder_reorder_window_ns, 4_000);
         assert_eq!(p.validate(), Ok(()));
         // BCM2837 gpiochip0 has 54 lines.
         assert_eq!(p.validate_for_chip(54), Ok(()));

@@ -3,15 +3,17 @@
 
 mod common;
 
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bend_api::{Cmd, PhaseKind};
+use bend_core::quad::Line;
 use bend_core::{BendResult, Relays, StartError};
 use bend_ctl::sim::{SimConfig, SimIo, SimKill, SimWaker};
 use bend_ctl::{
-    Axis, ControlLoop, CtlEvent, Flow, InputEvent, InputLevels, Io, IoError, WaitUntil,
+    Axis, ControlLoop, CtlEvent, EventKind, Flow, InputEvent, InputLevels, Io, IoError, WaitUntil,
 };
 use common::{CPD, Rig, ctl_config, params, virtual_sim};
 
@@ -466,4 +468,245 @@ fn panic_unwinding_switches_relays_off() {
         exited |= e == CtlEvent::Exited;
     }
     assert!(exited);
+}
+
+#[test]
+fn start_refused_while_remote_stop_is_held() {
+    let mut r = Rig::virt();
+    r.send(Cmd::ZeroAngle);
+    r.send(Cmd::SetTarget(20 * CPD));
+    r.step();
+    r.sim.press_remote_stop(None);
+    r.step(); // STOP edge
+    for _ in 0..3 {
+        r.step();
+    }
+    assert!(r.snap().remote_stop);
+
+    // HMI start in a later iteration: refused, no relay.
+    r.send(Cmd::Start);
+    r.step();
+    assert!(r.has_event(&CtlEvent::StartRejected(StartError::StopActive)));
+    assert_eq!(r.sim.relays(), Relays::Off);
+    assert_eq!(r.snap().phase, PhaseKind::Idle);
+
+    // Remote START while STOP is still held: refused at the re-check.
+    r.sim.press_remote_start(Some(2_000));
+    let t0 = r.sim.now_us();
+    while r.sim.now_us() < t0 + 5_000 {
+        r.step();
+        assert_eq!(r.sim.relays(), Relays::Off);
+        assert_eq!(r.snap().phase, PhaseKind::Idle);
+    }
+    let rejected = r
+        .events
+        .iter()
+        .filter(|e| **e == CtlEvent::StartRejected(StartError::StopActive))
+        .count();
+    assert_eq!(rejected, 2);
+
+    // Released: the next start works.
+    r.sim.release_remote_stop();
+    r.send(Cmd::Start);
+    r.step();
+    assert_eq!(r.snap().phase, PhaseKind::MovingUp);
+    assert_eq!(r.sim.relays(), Relays::Up);
+}
+
+#[test]
+fn start_refused_when_stop_is_stuck_since_power_up() {
+    let (io, sim) = SimIo::new(virtual_sim());
+    sim.press_remote_stop(None);
+    let (lp, h) = ControlLoop::new(io, params(), ctl_config()).expect("loop");
+    let mut r = Rig {
+        lp,
+        h,
+        sim,
+        events: Vec::new(),
+    };
+    r.send(Cmd::ZeroAngle);
+    r.send(Cmd::SetTarget(20 * CPD));
+    r.step();
+    r.send(Cmd::Start);
+    r.step();
+    assert!(r.has_event(&CtlEvent::StartRejected(StartError::StopActive)));
+    assert_eq!(r.sim.relays(), Relays::Off);
+    let s = r.snap();
+    assert_eq!(s.phase, PhaseKind::Idle);
+    assert!(s.remote_stop);
+}
+
+/// Io wrapper: injected events are delivered first (backlog tests), and
+/// optionally the remote STOP *edges* are swallowed so only the level is
+/// left (lost-edge tests).
+struct ScriptIo {
+    inner: SimIo,
+    inject: Arc<Mutex<VecDeque<InputEvent>>>,
+    drop_stop_edges: bool,
+}
+
+impl Io for ScriptIo {
+    type Waker = SimWaker;
+    type Kill = SimKill;
+    fn now_us(&self) -> u64 {
+        self.inner.now_us()
+    }
+    fn set_relays(&mut self, relays: Relays) -> Result<(), IoError> {
+        self.inner.set_relays(relays)
+    }
+    fn wait(&mut self, until: WaitUntil, events: &mut [InputEvent]) -> Result<usize, IoError> {
+        {
+            let mut q = self.inject.lock().unwrap();
+            if !q.is_empty() {
+                let mut n = 0;
+                while n < events.len() {
+                    let Some(e) = q.pop_front() else { break };
+                    events[n] = e;
+                    n += 1;
+                }
+                return Ok(n);
+            }
+        }
+        let n = self.inner.wait(until, events)?;
+        if !self.drop_stop_edges {
+            return Ok(n);
+        }
+        let mut k = 0;
+        let mut i = 0;
+        while i < n {
+            if events[i].kind != EventKind::RemoteStop {
+                events[k] = events[i];
+                k += 1;
+            }
+            i += 1;
+        }
+        Ok(k)
+    }
+    fn read_levels(&mut self) -> Result<InputLevels, IoError> {
+        self.inner.read_levels()
+    }
+    fn waker(&self) -> Result<SimWaker, IoError> {
+        self.inner.waker()
+    }
+    fn relay_kill(&self) -> Result<SimKill, IoError> {
+        self.inner.relay_kill()
+    }
+}
+
+struct ScriptRig {
+    lp: ControlLoop<ScriptIo>,
+    h: bend_ctl::CtlHandle,
+    sim: bend_ctl::sim::SimControl,
+    inject: Arc<Mutex<VecDeque<InputEvent>>>,
+    events: Vec<CtlEvent>,
+}
+
+impl ScriptRig {
+    fn new(drop_stop_edges: bool) -> Self {
+        let (inner, sim) = SimIo::new(virtual_sim());
+        let inject = Arc::new(Mutex::new(VecDeque::new()));
+        let io = ScriptIo {
+            inner,
+            inject: Arc::clone(&inject),
+            drop_stop_edges,
+        };
+        let (lp, h) = ControlLoop::new(io, params(), ctl_config()).expect("loop");
+        ScriptRig {
+            lp,
+            h,
+            sim,
+            inject,
+            events: Vec::new(),
+        }
+    }
+
+    fn step(&mut self) {
+        self.lp.iterate().expect("iterate");
+        while let Some(e) = self.h.try_event() {
+            self.events.push(e);
+        }
+    }
+}
+
+#[test]
+fn held_stop_without_edge_stops_a_running_bend() {
+    let mut r = ScriptRig::new(true);
+    r.h.send(Cmd::ZeroAngle).unwrap();
+    r.h.send(Cmd::SetTarget(90 * CPD)).unwrap();
+    r.h.send(Cmd::Start).unwrap();
+    r.step();
+    let end = r.sim.now_us() + 2_000_000;
+    while r.h.snapshot().angle < 5 * CPD && r.sim.now_us() < end {
+        r.step();
+    }
+    assert_eq!(r.sim.relays(), Relays::Up);
+    // The STOP edge is lost; only the level read can see it.
+    r.sim.press_remote_stop(None);
+    let t0 = r.sim.now_us();
+    while r.h.snapshot().phase != PhaseKind::Idle && r.sim.now_us() < t0 + 100_000 {
+        r.step();
+    }
+    let dt = r.sim.now_us() - t0;
+    assert_eq!(r.sim.relays(), Relays::Off);
+    assert!(r.events.contains(&CtlEvent::Finished(BendResult::Stopped)));
+    // At the latest one liveness tick (10 ms) later.
+    assert!(dt <= 11_000, "stopped after {dt} µs");
+}
+
+#[test]
+fn rezero_discards_edges_from_before_the_zeroing() {
+    let mut r = ScriptRig::new(false);
+    let t_before = r.sim.now_us();
+    r.h.send(Cmd::ZeroAngle).unwrap();
+    r.h.send(Cmd::ZeroLength).unwrap();
+    r.step();
+    assert!(r.h.snapshot().length_zeroed);
+    // Backlog from before the zeroing (still queued in the kernel FIFO):
+    // one full forward cycle of the length encoder from 00 back to 00 plus
+    // one edge whose level already matches (both already contained in the
+    // levels read for the zeroing), and the same for the angle encoder.
+    let enc = |axis, line, level, t| InputEvent {
+        t_us: t,
+        kind: EventKind::Encoder {
+            axis,
+            line,
+            level,
+            gap: false,
+        },
+    };
+    {
+        let mut q = r.inject.lock().unwrap();
+        for axis in [Axis::Length, Axis::Angle] {
+            q.push_back(enc(axis, Line::A, true, t_before - 50));
+            q.push_back(enc(axis, Line::B, true, t_before - 40));
+            q.push_back(enc(axis, Line::A, false, t_before - 30));
+            q.push_back(enc(axis, Line::B, false, t_before - 20));
+            q.push_back(enc(axis, Line::A, false, t_before - 10));
+        }
+    }
+    r.step();
+    let s = r.h.snapshot();
+    assert_eq!(s.length, 0);
+    assert_eq!(s.angle, 0);
+    assert!(s.length_zeroed);
+    assert!(s.angle_zeroed);
+    assert_eq!(s.lost_edges_length, 0);
+    assert_eq!(s.lost_edges_angle, 0);
+    assert!(
+        !r.events.iter().any(|e| matches!(e, CtlEvent::EdgesLost(_))),
+        "{:?}",
+        r.events
+    );
+
+    // Edges after the zeroing are counted as usual.
+    let t_after = r.sim.now_us() + 1;
+    r.inject
+        .lock()
+        .unwrap()
+        .push_back(enc(Axis::Length, Line::A, true, t_after));
+    r.step();
+    let s = r.h.snapshot();
+    assert_eq!(s.length, 1);
+    assert!(s.length_zeroed);
+    assert_eq!(s.lost_edges_length, 0);
 }

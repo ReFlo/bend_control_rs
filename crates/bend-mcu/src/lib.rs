@@ -17,8 +17,8 @@
 //!   axis was zeroed ([`StartError::NotZeroed`] otherwise). The MCU keeps
 //!   nothing across a reset.
 //! * Remote STOP is level-sensitive: while the input is active every tick
-//!   stops a running bend, and a start in that time ends at once with
-//!   [`BendResult::Stopped`] without the relays ever switching on. The
+//!   stops a running bend, and a start in that time is refused with
+//!   [`StartError::StopActive`] without the relays ever switching on. The
 //!   firmware additionally calls [`Controller::remote_stop`] from the EXTI
 //!   interrupt of the first falling edge.
 //! * Remote START must be released once and then be active continuously
@@ -528,14 +528,16 @@ impl Controller {
                 .push(McuMsg::StartRejected(StartError::NotZeroed));
             return;
         }
+        if self.inputs.remote_stop {
+            // STOP is held: refuse before the relays are ever driven.
+            self.events
+                .push(McuMsg::StartRejected(StartError::StopActive));
+            return;
+        }
         let angle = self.angle();
         match self.seq.start(target, angle, self.now_us) {
             Ok(()) => {
-                if self.inputs.remote_stop {
-                    // STOP is held: end the bend before the relays are ever
-                    // driven.
-                    self.stop();
-                } else if !self.seq.phase().is_active() {
+                if !self.seq.phase().is_active() {
                     // Finished within `start` (e.g. implausible movement).
                     if let Some(result) = self.seq.last_result() {
                         self.events.push(McuMsg::Finished(result));

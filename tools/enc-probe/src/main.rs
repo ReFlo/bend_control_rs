@@ -115,6 +115,12 @@ fn run() -> ExitCode {
             (st.seq_lost(Source::Angle), st.seq_lost(Source::Length))
         )
     );
+    println!(
+        "A/B-Reihenfolge mehrdeutig (< {} ns Abstand, als Verlust gewertet): Winkel {}, Länge {}",
+        pins.encoder_reorder_window_ns,
+        st.reordered(Source::Angle),
+        st.reordered(Source::Length)
+    );
     ExitCode::SUCCESS
 }
 

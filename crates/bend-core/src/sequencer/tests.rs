@@ -272,6 +272,171 @@ fn target_already_reached() {
     assert!(!m.log.iter().any(|(_, r)| *r == Relays::Up));
 }
 
+/// A sequencer in `MovingDown` at t = 2.4 s, angle 20°.
+fn in_moving_down() -> BendSequencer {
+    let mut seq = BendSequencer::new(params());
+    seq.set_zeroed(true);
+    seq.start(c(30.0), 0, 0).unwrap();
+    assert_eq!(seq.relays(), Relays::Up);
+    // Target reached at 1 s: dwell until 2 s.
+    assert_eq!(seq.update(c(30.0), 1_000_000), None);
+    assert_eq!(seq.relays(), Relays::Off);
+    assert_eq!(seq.update(c(30.0), 2_000_000), None);
+    assert_eq!(seq.relays(), Relays::Down);
+    assert_eq!(seq.update(c(20.0), 2_400_000), None);
+    assert!(matches!(seq.phase(), Phase::MovingDown { .. }));
+    seq
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DownEnd {
+    Stop,
+    Done,
+    Timeout,
+    WrongDirection,
+    AbortEncoder,
+    AbortLinkLost,
+}
+
+/// Ends the down movement of [`in_moving_down`]; returns the time of the
+/// switch-off (for stop/abort: the next time the sequencer sees).
+fn end_down(seq: &mut BendSequencer, how: DownEnd) -> u64 {
+    let t = match how {
+        DownEnd::Stop => {
+            assert_eq!(seq.stop(), Some(BendResult::Stopped));
+            2_400_000
+        }
+        DownEnd::Done => {
+            assert_eq!(seq.update(c(0.5), 2_500_000), Some(BendResult::Done));
+            2_500_000
+        }
+        DownEnd::Timeout => {
+            let t = 2_000_000 + 30_000_001;
+            assert_eq!(seq.update(c(20.0), t), Some(BendResult::Timeout));
+            t
+        }
+        DownEnd::WrongDirection => {
+            let a = c(20.0) + params().wrong_direction_margin + 1;
+            assert_eq!(seq.update(a, 2_500_000), Some(BendResult::WrongDirection));
+            assert!(seq.acknowledge());
+            2_500_000
+        }
+        DownEnd::AbortEncoder => {
+            assert_eq!(
+                seq.abort(BendResult::EncoderFault),
+                BendResult::EncoderFault
+            );
+            assert!(seq.set_zeroed(true));
+            2_400_000
+        }
+        DownEnd::AbortLinkLost => {
+            assert_eq!(seq.abort(BendResult::LinkLost), BendResult::LinkLost);
+            assert!(seq.acknowledge());
+            2_400_000
+        }
+    };
+    assert_eq!(seq.relays(), Relays::Off);
+    assert_eq!(seq.phase(), Phase::Idle);
+    t
+}
+
+#[test]
+fn reverse_deadtime_after_every_end_of_the_down_movement() {
+    use DownEnd::*;
+    for how in [
+        Stop,
+        Done,
+        Timeout,
+        WrongDirection,
+        AbortEncoder,
+        AbortLinkLost,
+    ] {
+        // Start at the very moment DOWN went off.
+        let mut seq = in_moving_down();
+        let t = end_down(&mut seq, how);
+        seq.start(c(30.0), c(10.0), t)
+            .unwrap_or_else(|e| panic!("{how:?}: {e:?}"));
+        assert_eq!(seq.relays(), Relays::Off, "{how:?}");
+        assert!(matches!(seq.phase(), Phase::MovingUp { .. }), "{how:?}");
+        assert_eq!(seq.next_deadline(), Some(t + 50_000), "{how:?}");
+        // The beam still coasts down: no wrong-direction fault while the
+        // relays are off.
+        assert_eq!(seq.update(c(8.0), t + 20_000), None, "{how:?}");
+        assert_eq!(seq.update(c(6.0), t + 49_999), None, "{how:?}");
+        assert_eq!(seq.relays(), Relays::Off, "{how:?}");
+        // Exactly after the dead time UP switches on.
+        assert_eq!(seq.update(c(6.0), t + 50_000), None, "{how:?}");
+        assert_eq!(seq.relays(), Relays::Up, "{how:?}");
+        // Stall / timeout count from the real begin of the movement.
+        assert_eq!(seq.next_deadline(), Some(t + 50_000 + 1_000_001), "{how:?}");
+
+        // Start 49 ms later: still 1 ms to wait.
+        let mut seq = in_moving_down();
+        let t = end_down(&mut seq, how);
+        assert_eq!(seq.update(c(10.0), t), None); // idle tick at the switch-off
+        seq.start(c(30.0), c(10.0), t + 49_000).unwrap();
+        assert_eq!(seq.relays(), Relays::Off, "{how:?}");
+        assert_eq!(seq.next_deadline(), Some(t + 50_000), "{how:?}");
+        assert_eq!(seq.update(c(10.0), t + 49_999), None);
+        assert_eq!(seq.relays(), Relays::Off, "{how:?}");
+        assert_eq!(seq.update(c(10.0), t + 50_000), None);
+        assert_eq!(seq.relays(), Relays::Up, "{how:?}");
+
+        // Start 50 ms later: UP at once.
+        let mut seq = in_moving_down();
+        let t = end_down(&mut seq, how);
+        assert_eq!(seq.update(c(10.0), t), None);
+        seq.start(c(30.0), c(10.0), t + 50_000).unwrap();
+        assert_eq!(seq.relays(), Relays::Up, "{how:?}");
+    }
+}
+
+#[test]
+fn stop_without_time_counts_dead_time_from_the_next_time_seen() {
+    let mut seq = in_moving_down();
+    assert_eq!(seq.stop(), Some(BendResult::Stopped));
+    // No update in between: the switch-off time is unknown, the start's
+    // time is used (conservative).
+    seq.start(c(30.0), c(10.0), 2_430_000).unwrap();
+    assert_eq!(seq.relays(), Relays::Off);
+    assert_eq!(seq.next_deadline(), Some(2_480_000));
+}
+
+#[test]
+fn stop_while_waiting_for_dead_time_never_switches_up() {
+    let mut seq = in_moving_down();
+    let t = end_down(&mut seq, DownEnd::Done);
+    seq.start(c(30.0), c(10.0), t).unwrap();
+    assert_eq!(seq.stop(), Some(BendResult::Stopped));
+    assert_eq!(seq.relays(), Relays::Off);
+    assert_eq!(seq.update(c(10.0), t + 60_000), None);
+    assert_eq!(seq.relays(), Relays::Off);
+    assert_eq!(seq.phase(), Phase::Idle);
+}
+
+#[test]
+fn target_reached_while_waiting_goes_down_without_up() {
+    let mut seq = in_moving_down();
+    let t = end_down(&mut seq, DownEnd::Stop);
+    // Beam is still at 20°, target 15°: no UP at all, dwell then down.
+    seq.start(c(15.0), c(20.0), t).unwrap();
+    assert!(matches!(seq.phase(), Phase::Dwell { .. }));
+    assert_eq!(seq.relays(), Relays::Off);
+    assert_eq!(seq.update(c(20.0), t + 1_000_000), None);
+    assert_eq!(seq.relays(), Relays::Down);
+}
+
+#[test]
+fn restart_in_the_same_direction_needs_no_dead_time() {
+    let mut seq = BendSequencer::new(params());
+    seq.set_zeroed(true);
+    seq.start(c(30.0), 0, 0).unwrap();
+    assert_eq!(seq.update(c(5.0), 200_000), None);
+    assert_eq!(seq.stop(), Some(BendResult::Stopped));
+    seq.start(c(30.0), c(5.0), 200_000).unwrap();
+    assert_eq!(seq.relays(), Relays::Up);
+}
+
 #[test]
 fn start_refused_when_not_zeroed() {
     let mut seq = BendSequencer::new(params());
@@ -435,6 +600,10 @@ mod props {
             let mut seq = BendSequencer::new(params());
             let mut t = 0u64;
             let mut angle = 0i64;
+            // Observed relay history for the reverse dead time check.
+            let mut prev = Relays::Off;
+            let mut last_dir = Relays::Off;
+            let mut off_at = 0u64;
             for e in events {
                 let finished = match e {
                     Ev::Move(d) => { t += 1_000; angle += i64::from(d); seq.update(angle, t) }
@@ -445,9 +614,32 @@ mod props {
                     Ev::Ack => { seq.acknowledge(); None }
                     Ev::Zero => { if seq.set_zeroed(true) { angle = 0; } None }
                 };
+                let r = seq.relays();
+                if r != prev {
+                    if r == Relays::Off {
+                        last_dir = prev;
+                        off_at = t;
+                    } else {
+                        prop_assert_eq!(prev, Relays::Off, "direct reversal");
+                        if last_dir != Relays::Off && last_dir != r {
+                            prop_assert!(
+                                t >= off_at + 50_000,
+                                "{:?} after {:?} with only {} µs off", r, last_dir, t - off_at
+                            );
+                        }
+                    }
+                    prev = r;
+                }
                 match (seq.phase(), seq.relays()) {
                     (Phase::Idle, r) => prop_assert_eq!(r, Relays::Off),
-                    (Phase::MovingUp { .. }, r) => prop_assert_eq!(r, Relays::Up),
+                    // Off only while the reverse dead time runs.
+                    (Phase::MovingUp { start_us, .. }, r) => {
+                        if start_us > t {
+                            prop_assert_eq!(r, Relays::Off);
+                        } else {
+                            prop_assert_eq!(r, Relays::Up);
+                        }
+                    }
                     (Phase::Dwell { .. }, r) => prop_assert_eq!(r, Relays::Off),
                     (Phase::MovingDown { .. }, r) => prop_assert_eq!(r, Relays::Down),
                 }

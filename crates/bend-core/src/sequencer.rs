@@ -14,6 +14,15 @@
 //!   switches the relays off first, like the `finally` blocks in Python.
 //! * Between up and down the relays are off for at least
 //!   `max(dwell, reverse_deadtime)`.
+//! * Every change of direction – also across bends, e.g. a new start
+//!   right after a stop, fault or `Done` during the down movement – has
+//!   the relays off for at least `reverse_deadtime`. A start that comes
+//!   too early enters [`Phase::MovingUp`] with the relays still off and
+//!   switches UP on once the dead time has passed (see
+//!   [`BendSequencer::next_deadline`]). If the time of a switch-off is not
+//!   known ([`BendSequencer::stop`] / [`BendSequencer::abort`] take no
+//!   time), the dead time counts from the next time passed in, which is
+//!   never earlier than the real switch-off.
 //! * A start is refused unless the angle axis is zeroed, no fault is
 //!   latched, the target is within `0..=max_angle` and the current angle is
 //!   plausible.
@@ -117,6 +126,11 @@ pub enum StartError {
     TargetOutOfRange,
     /// The current angle is outside the plausible range.
     AngleImplausible,
+    /// The remote STOP input is held. Reported by the runtimes (control
+    /// loop, MCU firmware), not by [`BendSequencer::start`] itself.
+    /// Appended last so the wire encoding of the other variants is
+    /// unchanged.
+    StopActive,
 }
 
 impl fmt::Display for StartError {
@@ -127,6 +141,7 @@ impl fmt::Display for StartError {
             StartError::Faulted(r) => write!(f, "Fehler quittieren: {r}"),
             StartError::TargetOutOfRange => f.write_str("Sollwinkel außerhalb des Bereichs"),
             StartError::AngleImplausible => f.write_str("Istwinkel unplausibel"),
+            StartError::StopActive => f.write_str("STOPP ist gedrückt"),
         }
     }
 }
@@ -174,8 +189,11 @@ pub enum Phase {
     /// No bend running, relays off.
     Idle,
     /// Moving up to `target - tolerance`.
+    ///
+    /// If `start_us` lies in the future, the relays are still off: the
+    /// reverse dead time after a previous down movement has not passed yet.
     MovingUp {
-        /// Start time of the movement.
+        /// Start time of the movement (relay UP on from this time).
         start_us: u64,
         /// Target angle (without tolerance).
         target: i64,
@@ -224,6 +242,12 @@ pub struct BendSequencer {
     last_result: Option<BendResult>,
     /// Latest time passed to `start`/`update`.
     now_us: u64,
+    /// Direction that was switched on last (`Off` = never).
+    last_dir: Relays,
+    /// When the relays went from `last_dir` to off; `None` while they are
+    /// on, or if the switch-off happened without a time (then the next
+    /// time passed in is used, which is conservative).
+    off_since_us: Option<u64>,
 }
 
 impl BendSequencer {
@@ -237,6 +261,8 @@ impl BendSequencer {
             fault: None,
             last_result: None,
             now_us: 0,
+            last_dir: Relays::Off,
+            off_since_us: None,
         }
     }
 
@@ -300,7 +326,9 @@ impl BendSequencer {
     /// Starts a bend to `target` (counts) from the current `angle`.
     ///
     /// On success the relays are already set (up, or still off if the
-    /// target is already reached); the caller applies [`Self::relays`].
+    /// target is already reached or the reverse dead time after a previous
+    /// down movement has not passed yet); the caller applies
+    /// [`Self::relays`].
     pub fn start(&mut self, target: i64, angle: i64, now_us: u64) -> Result<(), StartError> {
         if self.phase.is_active() {
             return Err(StartError::Busy);
@@ -317,12 +345,19 @@ impl BendSequencer {
         if !self.params.angle_plausible(angle) {
             return Err(StartError::AngleImplausible);
         }
+        self.now_us = self.now_us.max(now_us);
+        self.note_time(self.now_us);
+        // Reverse dead time: UP only once the relays have been off long
+        // enough after a down movement.
+        let begin = self.earliest(Relays::Up).max(now_us);
         self.phase = Phase::MovingUp {
-            start_us: now_us,
+            start_us: begin,
             target,
             peak: angle,
         };
-        self.relays = Relays::Up;
+        if begin <= now_us {
+            self.set_relays(Relays::Up);
+        }
         self.last_result = None;
         // Handles "target already reached" at once.
         let _ = self.update(angle, now_us);
@@ -333,9 +368,9 @@ impl BendSequencer {
     /// was running.
     pub fn stop(&mut self) -> Option<BendResult> {
         if self.phase.is_active() {
-            Some(self.finish(BendResult::Stopped))
+            Some(self.finish(BendResult::Stopped, None))
         } else {
-            self.relays = Relays::Off;
+            self.switch_off(None);
             None
         }
     }
@@ -345,9 +380,9 @@ impl BendSequencer {
     /// fault requires zeroing again. Works in every phase.
     pub fn abort(&mut self, reason: BendResult) -> BendResult {
         if self.phase.is_active() {
-            self.finish(reason)
+            self.finish(reason, None)
         } else {
-            self.relays = Relays::Off;
+            self.switch_off(None);
             self.apply_result_side_effects(reason);
             reason
         }
@@ -357,13 +392,14 @@ impl BendSequencer {
     /// bend finished in this call.
     pub fn update(&mut self, angle: i64, now_us: u64) -> Option<BendResult> {
         self.now_us = self.now_us.max(now_us);
+        self.note_time(self.now_us);
         // A few transitions can happen in one call (e.g. target already
         // reached and zero dwell); bounded to keep the call O(1).
         for _ in 0..4 {
             let p = self.params;
             match self.phase {
                 Phase::Idle => {
-                    self.relays = Relays::Off;
+                    self.switch_off(Some(now_us));
                     return None;
                 }
                 Phase::MovingUp {
@@ -372,75 +408,91 @@ impl BendSequencer {
                     peak,
                 } => {
                     if angle < p.min_plausible {
-                        return Some(self.finish(BendResult::EncoderFault));
+                        return Some(self.finish(BendResult::EncoderFault, Some(now_us)));
                     }
                     if angle > p.max_angle + p.overtravel_margin {
-                        return Some(self.finish(BendResult::Overtravel));
+                        return Some(self.finish(BendResult::Overtravel, Some(now_us)));
                     }
                     if angle >= target - p.tolerance {
-                        self.relays = Relays::Off;
+                        self.switch_off(Some(now_us));
                         let pause = p.dwell_us.max(p.reverse_deadtime_us);
                         self.phase = Phase::Dwell {
                             until_us: now_us.saturating_add(pause),
                         };
                         continue;
                     }
+                    if now_us < start_us {
+                        // Reverse dead time still running: relays stay
+                        // off; the movement (and its stall / timeout /
+                        // direction checks) begins at `start_us`. The
+                        // beam may still coast down, so the reference for
+                        // the direction check follows the angle.
+                        self.phase = Phase::MovingUp {
+                            start_us,
+                            target,
+                            peak: angle,
+                        };
+                        self.switch_off(Some(now_us));
+                        return None;
+                    }
                     let elapsed = now_us.saturating_sub(start_us);
                     if elapsed > p.stall_timeout_us && angle < p.stall_min {
-                        return Some(self.finish(BendResult::Stall));
+                        return Some(self.finish(BendResult::Stall, Some(now_us)));
                     }
                     if elapsed > p.max_move_us {
-                        return Some(self.finish(BendResult::Timeout));
+                        return Some(self.finish(BendResult::Timeout, Some(now_us)));
                     }
                     let peak = peak.max(angle);
                     if peak - angle > p.wrong_direction_margin {
-                        return Some(self.finish(BendResult::WrongDirection));
+                        return Some(self.finish(BendResult::WrongDirection, Some(now_us)));
                     }
                     self.phase = Phase::MovingUp {
                         start_us,
                         target,
                         peak,
                     };
-                    self.relays = Relays::Up;
+                    self.set_relays(Relays::Up);
                     return None;
                 }
                 Phase::Dwell { until_us } => {
                     if angle < p.min_plausible {
-                        return Some(self.finish(BendResult::EncoderFault));
+                        return Some(self.finish(BendResult::EncoderFault, Some(now_us)));
                     }
                     if angle > p.max_angle + p.overtravel_margin {
-                        return Some(self.finish(BendResult::Overtravel));
+                        return Some(self.finish(BendResult::Overtravel, Some(now_us)));
                     }
-                    self.relays = Relays::Off;
-                    if now_us < until_us {
+                    self.switch_off(Some(now_us));
+                    // `until_us` already includes the reverse dead time;
+                    // the generic check is kept as a second line of defence.
+                    if now_us < until_us.max(self.earliest(Relays::Down)) {
                         return None;
                     }
                     self.phase = Phase::MovingDown {
                         start_us: now_us,
                         low: angle,
                     };
-                    self.relays = Relays::Down;
+                    self.set_relays(Relays::Down);
                     continue;
                 }
                 Phase::MovingDown { start_us, low } => {
                     if angle < p.min_plausible {
-                        return Some(self.finish(BendResult::EncoderFault));
+                        return Some(self.finish(BendResult::EncoderFault, Some(now_us)));
                     }
                     if angle > p.max_angle + p.overtravel_margin {
-                        return Some(self.finish(BendResult::Overtravel));
+                        return Some(self.finish(BendResult::Overtravel, Some(now_us)));
                     }
                     if angle <= p.home {
-                        return Some(self.finish(BendResult::Done));
+                        return Some(self.finish(BendResult::Done, Some(now_us)));
                     }
                     if now_us.saturating_sub(start_us) > p.max_move_us {
-                        return Some(self.finish(BendResult::Timeout));
+                        return Some(self.finish(BendResult::Timeout, Some(now_us)));
                     }
                     let low = low.min(angle);
                     if angle - low > p.wrong_direction_margin {
-                        return Some(self.finish(BendResult::WrongDirection));
+                        return Some(self.finish(BendResult::WrongDirection, Some(now_us)));
                     }
                     self.phase = Phase::MovingDown { start_us, low };
-                    self.relays = Relays::Down;
+                    self.set_relays(Relays::Down);
                     return None;
                 }
             }
@@ -455,6 +507,8 @@ impl BendSequencer {
         match self.phase {
             Phase::Idle => None,
             // Conditions are "elapsed > limit", so the deadline is 1 µs later.
+            // Reverse dead time before UP switches on.
+            Phase::MovingUp { start_us, .. } if start_us > self.now_us => Some(start_us),
             Phase::MovingUp { start_us, .. } => {
                 let stall = start_us
                     .saturating_add(p.stall_timeout_us)
@@ -468,15 +522,61 @@ impl BendSequencer {
                     stall.min(timeout)
                 })
             }
-            Phase::Dwell { until_us } => Some(until_us),
+            Phase::Dwell { until_us } => Some(until_us.max(self.earliest(Relays::Down))),
             Phase::MovingDown { start_us, .. } => {
                 Some(start_us.saturating_add(p.max_move_us).saturating_add(1))
             }
         }
     }
 
-    fn finish(&mut self, result: BendResult) -> BendResult {
-        self.relays = Relays::Off;
+    /// Earliest time at which the relays may switch to `dir` without
+    /// violating the reverse dead time (`0` = at once).
+    fn earliest(&self, dir: Relays) -> u64 {
+        if self.relays == dir {
+            return 0;
+        }
+        if self.relays != Relays::Off {
+            // The other direction is on: it has to go off first.
+            return u64::MAX;
+        }
+        if self.last_dir == Relays::Off || self.last_dir == dir {
+            return 0;
+        }
+        match self.off_since_us {
+            Some(t) => t.saturating_add(self.params.reverse_deadtime_us),
+            // Unknown switch-off time and no time seen since: not yet.
+            None => u64::MAX,
+        }
+    }
+
+    /// Fills in an unknown switch-off time with the first time seen after
+    /// it (never earlier than the real switch-off).
+    fn note_time(&mut self, now_us: u64) {
+        if self.relays == Relays::Off && self.off_since_us.is_none() {
+            self.off_since_us = Some(now_us);
+        }
+    }
+
+    /// Switches a direction on (or keeps it on).
+    fn set_relays(&mut self, dir: Relays) {
+        debug_assert!(dir != Relays::Off);
+        self.relays = dir;
+        self.last_dir = dir;
+        self.off_since_us = None;
+    }
+
+    /// Switches the relays off, remembering when (if known). The latest
+    /// time seen is used if it is later (callers passing a time that runs
+    /// backwards must not shorten the dead time).
+    fn switch_off(&mut self, now_us: Option<u64>) {
+        if self.relays != Relays::Off {
+            self.relays = Relays::Off;
+            self.off_since_us = now_us.map(|t| t.max(self.now_us));
+        }
+    }
+
+    fn finish(&mut self, result: BendResult, now_us: Option<u64>) -> BendResult {
+        self.switch_off(now_us);
         self.phase = Phase::Idle;
         self.last_result = Some(result);
         self.apply_result_side_effects(result);

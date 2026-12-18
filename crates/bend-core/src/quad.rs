@@ -14,6 +14,13 @@
 //!   an edge on that line was lost; that is counted as illegal and the
 //!   state is re-synchronised to the reported level.
 //!
+//!   Limit: the toggle model only sees an *odd* number of lost edges per
+//!   line, and it cannot see two edges on different lines that the kernel
+//!   delivers in the wrong order (both pending in one bank interrupt on
+//!   the Pi). The latter is caught only heuristically by timestamp in
+//!   `bend-io-linux` (`edge` module); variant B counts in hardware and has
+//!   neither limit.
+//!
 //! Direction convention: *A leads B* (A rises first) counts up. Use
 //! [`QuadDecoder::set_inverted`] (setting `angle_invert` / `length_invert`)
 //! if the encoder is mounted the other way round.

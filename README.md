@@ -138,8 +138,15 @@ erfasst eine Flanke im Interrupt, liest den Pegel aber erst danach im
 IRQ-Thread. Der Längenanschlag erzeugt von Hand bewegt 40 000–80 000
 Flanken/s (bisherige Divisoren 10 Counts/° und 20 Counts/mm sind x1-Werte,
 intern wird x4 gezählt); verlustfrei schafft reine Pi-Software nur etwa
-3 000–10 000 Flanken/s. Jede Lücke wird aber erkannt (illegaler
-Gray-Code-Übergang, Lücke in der Kernel-Sequenznummer, FIFO-Überlauf):
+3 000–10 000 Flanken/s. Verluste werden in aller Regel erkannt (illegaler
+Gray-Code-Übergang, Lücke in der Kernel-Sequenznummer, FIFO-Überlauf).
+Eine bekannte Lücke: Kommen eine B- und eine A-Flanke so dicht nacheinander,
+dass der Kernel beide im selben Interrupt bearbeitet, meldet er sie in der
+Reihenfolge der GPIO-Nummer statt der zeitlichen Reihenfolge – der Zähler
+läge dann ohne Fehlermeldung um 4 daneben. Zwei Flanken auf verschiedenen
+Leitungen mit weniger als 4 µs Zeitstempelabstand werden deshalb ebenfalls
+als Verlust gewertet (Heuristik, `encoder_reorder_window_ns`). In allen
+diesen Fällen gilt:
 
 * Winkel: laufende Biegung wird mit **„Encoderfehler – Winkel neu nullen“**
   abgebrochen, ein neuer Start ist erst nach erneutem Nullen möglich.
@@ -407,6 +414,10 @@ Reichweite. Den Dienst während der Messungen stoppen:
 - [ ] STOPP-Taste in der Oberfläche → Relais sofort aus, „Biegung gestoppt“.
 - [ ] Fern-STOPP → Relais sofort aus (Variante B: mit Oszilloskop
       Flanke → Relais messen).
+- [ ] Fern-STOPP gedrückt halten, dann START in der Oberfläche und
+      Fern-START → kein Relais zieht an, Meldung „STOPP ist gedrückt“.
+- [ ] Während der Abwärtsbewegung STOPP und sofort wieder START → Relais
+      „AUF“ zieht frühestens nach der Totzeit (`reverse_deadtime_ms`) an.
 - [ ] `sudo kill -9 $(pidof bend-control)` → Relais fallen ab (Ausgänge
       werden freigegeben, Pull-downs; danach `ExecStopPost`), systemd startet
       den Dienst neu, Winkel ist **nicht** genullt.
@@ -449,7 +460,7 @@ mit Standardwerten angelegt.
 | `stall_timeout_s` | neu | 1.0 | Zeit, in der die Wange `stall_min_angle` erreichen muss (s) |
 | `stall_min_angle` | neu | 5.0 | Mindestweg gegen „Biegewange bewegt sich nicht“ (°) |
 | `max_move_time_s` | neu | 30.0 | Höchstdauer einer Bewegung (s) |
-| `reverse_deadtime_ms` | neu | 50 | Totzeit zwischen AUF und AB (ms) |
+| `reverse_deadtime_ms` | neu | 50 | Mindestzeit beider Relais aus vor jedem Richtungswechsel AUF ↔ AB (ms), auch bei einem Neustart direkt nach Stopp/Fehler/Fertig in der Abwärtsbewegung |
 | `angle_invert`, `length_invert` | neu | no | Zählrichtung umkehren (`yes`/`no`) |
 | `backend` | neu | gpio | `gpio` (Variante A), `mcu` (Variante B), `sim` |
 | `serial_port` | neu | /dev/ttyAMA0 | Schnittstelle zum STM32 (`/dev/bend-mcu` bei USB) |
@@ -468,9 +479,9 @@ Bewusste, sicherheitsbezogene Verhaltensänderungen:
 | Zählerstände | von `pigpio_encoder` still begrenzt (Winkel −3000…16000, Länge ≤ 300000 Counts) | **keine stille Begrenzung**: unplausibler Winkel → Fehler bzw. Start abgelehnt („Istwinkel unplausibel“) |
 | Schrittverlust | unbemerkt | erkannt → „Encoderfehler – Winkel neu nullen“ (Winkel) bzw. Anschlag nicht mehr genullt |
 | Fehlerergebnisse | Fertig, Gestoppt, Stillstand, Zeitüberschreitung | zusätzlich **Encoderfehler, Maximalwinkel überschritten, Falsche Bewegungsrichtung, Verbindung zur Steuerung verloren, Watchdog ausgelöst**; die vier letzten sind gespeichert und müssen mit „Quittieren“ bestätigt werden |
-| STOPP | Glitch-Filter 100 µs, dann Callback | **ohne Entprellung**: erste Flanke → Relais aus (Variante B im Interrupt) |
+| STOPP | Glitch-Filter 100 µs, dann Callback | **ohne Entprellung**: erste Flanke → Relais aus (Variante B im Interrupt); solange STOPP gedrückt ist, wird jeder Start abgelehnt („STOPP ist gedrückt“) und eine laufende Biegung gestoppt |
 | Fern-START | Glitch-Filter 300 µs, dann Callback | 300 µs Nachprüfung ab der Flanke (gleiche Störfestigkeit), Start mit dem gespeicherten Sollwinkel |
-| Relais | zwei unabhängige Ausgänge | Typ `Relays {Off, Up, Down}`: beide gleichzeitig unmöglich, ≥ 50 ms Totzeit vor Richtungswechsel |
+| Relais | zwei unabhängige Ausgänge | Typ `Relays {Off, Up, Down}`: beide gleichzeitig unmöglich, ≥ 50 ms Totzeit vor jedem Richtungswechsel (auch AB → Neustart AUF) |
 | Absturz / Hänger | Relais bleiben im letzten Zustand | Supervisor (50 ms), systemd-Watchdog (1 s), Panic-Hook, `--relays-off` nach jedem Ende, Hardware-Watchdog |
 | Einstellungen | direktes Überschreiben | atomisches Speichern, entprellt |
 

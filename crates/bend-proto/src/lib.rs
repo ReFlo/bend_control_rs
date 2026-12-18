@@ -37,7 +37,11 @@ pub mod cobs;
 pub mod crc;
 
 /// Protocol version; host and MCU must agree.
-pub const PROTO_VERSION: u16 = 1;
+///
+/// History: 1 = first version; 2 = [`StartError::StopActive`] (start
+/// refused while the remote STOP is held; before, such a start was
+/// reported as `Finished(Stopped)`).
+pub const PROTO_VERSION: u16 = 2;
 /// Host heartbeat period.
 pub const HEARTBEAT_PERIOD_MS: u32 = 50;
 /// MCU stops the machine after this long without a valid host frame.
@@ -343,9 +347,25 @@ mod tests {
             McuMsg::Status(status()),
             McuMsg::Finished(BendResult::Done),
             McuMsg::StartRejected(StartError::Faulted(BendResult::LinkLost)),
+            McuMsg::StartRejected(StartError::StopActive),
             McuMsg::CommandRejected,
         ] {
             roundtrip(m);
+        }
+    }
+
+    #[test]
+    fn start_error_variants_keep_their_wire_index() {
+        // New variants are only ever appended.
+        let mut buf = [0u8; 8];
+        for (e, idx) in [
+            (StartError::Busy, 0u8),
+            (StartError::NotZeroed, 1),
+            (StartError::TargetOutOfRange, 3),
+            (StartError::AngleImplausible, 4),
+            (StartError::StopActive, 5),
+        ] {
+            assert_eq!(postcard::to_slice(&e, &mut buf).unwrap(), [idx], "{e:?}");
         }
     }
 

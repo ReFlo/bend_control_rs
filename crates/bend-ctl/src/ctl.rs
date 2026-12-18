@@ -11,7 +11,9 @@
 //!    same iteration is refused.
 //! 3. A tripped supervisor ([`crate::Supervisor`]) aborts with
 //!    [`BendResult::Watchdog`].
-//! 4. Encoder edges go through the two [`QuadDecoder`]s. Any lost angle
+//! 4. Encoder edges go through the two [`QuadDecoder`]s (edges older than
+//!    the last re-zeroing of their axis are skipped, their effect is
+//!    already in the levels read when zeroing). Any lost angle
 //!    edge (illegal transition or kernel sequence gap) aborts with
 //!    [`BendResult::EncoderFault`] – also when idle, then only the angle
 //!    axis is no longer zeroed. A lost length edge clears `length_zeroed`.
@@ -20,9 +22,16 @@
 //! 5. Due START re-check: start with the stored target only if the input
 //!    is still active.
 //! 6. Commands from the [`CtlHandle`] (bounded number per iteration).
-//! 7. [`BendSequencer::update`] with the current angle and time.
-//! 8. Relays written (only when changed), latency measured, snapshot
+//! 7. Periodic read of the input levels (every [`CtlConfig::tick_us`]).
+//! 8. [`BendSequencer::update`] with the current angle and time.
+//! 9. Relays written (only when changed), latency measured, snapshot
 //!    published, heartbeat incremented.
+//!
+//! **STOP is also level-sensitive:** every start (HMI or remote) re-reads
+//! the input levels first and is refused with [`StartError::StopActive`]
+//! while the remote STOP is held – also if it was pressed long before or
+//! is stuck since power-up. Every level read that shows STOP active stops
+//! a running bend (backup for a lost edge).
 //!
 //! Nothing in an iteration allocates; all buffers are fixed-size.
 
@@ -254,6 +263,11 @@ pub struct ControlLoop<I: Io> {
     start_recheck: Option<u64>,
     remote_start: bool,
     remote_stop: bool,
+    /// Time of the last angle re-zeroing while edges from before it may
+    /// still be queued (see [`ControlLoop::rezero`]).
+    angle_zero_t: Option<u64>,
+    /// Same for the length axis.
+    length_zero_t: Option<u64>,
     next_level_read: u64,
     max_latency_us: u32,
 }
@@ -298,6 +312,8 @@ impl<I: Io> ControlLoop<I> {
             start_recheck: None,
             remote_start: levels.remote_start,
             remote_stop: levels.remote_stop,
+            angle_zero_t: None,
+            length_zero_t: None,
             next_level_read: now.saturating_add(config.tick_us),
             max_latency_us: 0,
         };
@@ -414,6 +430,22 @@ impl<I: Io> ControlLoop<I> {
                     level,
                     gap,
                 } => {
+                    let zero_t = match axis {
+                        Axis::Angle => &mut self.angle_zero_t,
+                        Axis::Length => &mut self.length_zero_t,
+                    };
+                    if let Some(t0) = *zero_t
+                        && ev.t_us != 0
+                    {
+                        if ev.t_us <= t0 {
+                            // Happened before the levels were read for
+                            // the re-zeroing: already counted in them.
+                            continue;
+                        }
+                        // Events of one axis come in kernel order: nothing
+                        // older follows.
+                        *zero_t = None;
+                    }
                     let (dec, gaps, lost) = match axis {
                         Axis::Angle => (&mut self.angle, &mut self.angle_gaps, &mut angle_lost),
                         Axis::Length => (&mut self.length, &mut self.length_gaps, &mut length_lost),
@@ -469,27 +501,31 @@ impl<I: Io> ControlLoop<I> {
             self.on_cmd(cmd, now, &mut stopped);
         }
 
-        // 7. Sequencer.
+        // 7. Periodic level read (snapshot, level-sensitive STOP). Before
+        //    the relays are written, so a held STOP takes effect in this
+        //    iteration.
+        if now >= self.next_level_read {
+            self.next_level_read = now.saturating_add(self.config.tick_us);
+            match self.io.read_levels() {
+                Ok(l) => self.apply_levels(l),
+                Err(e) => self.emit(CtlEvent::Io(e)),
+            }
+        }
+
+        // 8. Sequencer.
         if self.seq.phase().is_active()
             && let Some(r) = self.seq.update(self.angle.count(), now)
         {
             self.emit(CtlEvent::Finished(r));
         }
 
-        // 8. Outputs.
+        // 9. Outputs.
         self.write_relays(self.seq.relays())?;
         let done = self.io.now_us();
         for ev in &self.buf[..n] {
             if ev.t_us != 0 && ev.kind != EventKind::Wake {
                 let lat = u32::try_from(done.saturating_sub(ev.t_us)).unwrap_or(u32::MAX);
                 self.max_latency_us = self.max_latency_us.max(lat);
-            }
-        }
-        if now >= self.next_level_read {
-            self.next_level_read = now.saturating_add(self.config.tick_us);
-            match self.io.read_levels() {
-                Ok(l) => self.apply_levels(l),
-                Err(e) => self.emit(CtlEvent::Io(e)),
             }
         }
         self.publish(true);
@@ -556,7 +592,15 @@ impl<I: Io> ControlLoop<I> {
     /// re-synchronised to the current line levels (after lost edges its
     /// idea of the line state may be wrong, which would otherwise be
     /// reported as a new loss at the next edge).
+    ///
+    /// Edges that happened before the level read but are still queued (in
+    /// the kernel FIFO or the [`Io`] implementation) are already part of
+    /// the levels; they are skipped by their timestamp, otherwise they
+    /// would be counted twice or reported as lost edges.
     fn rezero(&mut self, axis: Axis) -> bool {
+        // Taken before the read: every edge stamped at or before `t0` is
+        // contained in the levels read below.
+        let t0 = self.io.now_us();
         let levels = match self.io.read_levels() {
             Ok(l) => l,
             Err(e) => {
@@ -570,17 +614,34 @@ impl<I: Io> ControlLoop<I> {
                 self.angle = QuadDecoder::new(levels.angle.0, levels.angle.1);
                 self.angle.set_inverted(self.angle_invert);
                 self.angle_gaps = 0;
+                self.angle_zero_t = Some(t0);
             }
             Axis::Length => {
                 self.length = QuadDecoder::new(levels.length.0, levels.length.1);
                 self.length.set_inverted(self.length_invert);
                 self.length_gaps = 0;
+                self.length_zero_t = Some(t0);
             }
         }
         true
     }
 
     fn do_start(&mut self, now: u64) {
+        // Level-sensitive STOP: never start while it is held. Fresh levels,
+        // because the STOP may have been pressed (or be stuck) without an
+        // edge in this iteration.
+        match self.io.read_levels() {
+            Ok(l) => self.apply_levels(l),
+            Err(e) => {
+                // Cannot tell whether STOP is held: do not start.
+                self.emit(CtlEvent::Io(e));
+                return;
+            }
+        }
+        if self.remote_stop {
+            self.emit(CtlEvent::StartRejected(StartError::StopActive));
+            return;
+        }
         match self.seq.start(self.target, self.angle.count(), now) {
             Ok(()) => {
                 // With zero dwell and dead time a bend can finish inside
@@ -611,9 +672,16 @@ impl<I: Io> ControlLoop<I> {
         }
     }
 
+    /// Takes over freshly read input levels. A held STOP stops a running
+    /// bend (the relays are written later in the same iteration).
     fn apply_levels(&mut self, l: InputLevels) {
         self.remote_start = l.remote_start;
         self.remote_stop = l.remote_stop;
+        if l.remote_stop
+            && let Some(r) = self.seq.stop()
+        {
+            self.emit(CtlEvent::Finished(r));
+        }
     }
 
     fn write_relays(&mut self, r: Relays) -> Result<(), IoError> {

@@ -17,7 +17,7 @@ Verbindung (`bend-proto`).
 |---|---|
 | Nach Reset | Relais aus, keine Parameter, Winkel **nicht genullt**. Start wird abgelehnt, bis der Pi `SetParams` geschickt **und** den Winkel genullt hat. |
 | Steuertakt | TIM2-Interrupt mit 10 kHz (Priorität 1): Zähler lesen, 16 → 64 bit erweitern, Ablaufsteuerung, Relais schreiben. |
-| Fern-STOPP (PB14) | Erste fallende Flanke → EXTI-Interrupt (höchste Priorität) schaltet die Relais **sofort** per Registerzugriff ab. Solange der Eingang aktiv ist, wird jede laufende Biegung gestoppt; ein Start in dieser Zeit endet sofort mit „Gestoppt“, ohne dass ein Relais anzieht. |
+| Fern-STOPP (PB14) | Erste fallende Flanke → EXTI-Interrupt (höchste Priorität) schaltet die Relais **sofort** per Registerzugriff ab. Solange der Eingang aktiv ist, wird jede laufende Biegung gestoppt; ein Start in dieser Zeit wird mit „STOPP ist gedrückt“ abgelehnt, ohne dass ein Relais anzieht. |
 | Fern-START (PB15) | Eingang muss einmal losgelassen gewesen sein und dann ≥ 300 µs ununterbrochen aktiv sein (Abtastung mit 10 kHz). Ein Tastendruck = ein Start, mit dem zuletzt vom Pi gesetzten Sollwinkel (`SetTarget`). |
 | Verbindungsüberwachung | Nach dem ersten gültigen Telegramm: > 200 ms kein gültiges Telegramm → Relais aus, Fehler „Verbindung zur Steuerung verloren“ (muss quittiert werden). |
 | Watchdog | IWDG ≈ 100 ms, wird nur aus der Hauptschleife gefüttert und nur, wenn der 10-kHz-Takt läuft. Nach einem Watchdog-Reset meldet die Firmware den Fehler „Watchdog ausgelöst“. |
