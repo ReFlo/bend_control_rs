@@ -1,0 +1,14 @@
+[package]
+name = "bend-api"
+description = "Interface between the HMI and the machine backends (simulator, Pi GPIO, STM32 link)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bend-core = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/bend-core",
     "crates/bend-proto",
+    "crates/bend-api",
 ]
 # The STM32 firmware is built for thumbv7m-none-eabi with its own profile.
 exclude = ["firmware/stm32f103"]
@@ -17,6 +18,7 @@ rust-version = "1.95"
 [workspace.dependencies]
 bend-core = { path = "crates/bend-core", default-features = false }
 bend-proto = { path = "crates/bend-proto", default-features = false }
+bend-api = { path = "crates/bend-api" }
 serde = { version = "1", default-features = false, features = ["derive"] }
 postcard = { version = "1", default-features = false }
 proptest = "1"
