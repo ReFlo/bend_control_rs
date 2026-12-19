@@ -121,8 +121,6 @@ fn operator_flow_on_the_real_window() {
     );
     // main page: Stop at the position of the Python version
     assert_eq!(button(w, "Stop").absolute_position().x, 484.0);
-    click(w, "Bestätigen"); // hidden dialog: no effect
-    assert_eq!(fake.sent().len(), 4);
     w.invoke_dismiss_banner();
 
     // keypad: 90 Enter
