@@ -168,12 +168,19 @@ fn length_follows_the_stop_and_manual_position_sets_offset() {
     let mut h = Harness::new("length", true);
     h.zero();
     h.ctrl.input(UiInput::Sim(SimAction::MoveStop(100)));
-    h.wait_for("stop at 100 mm", |c, _| c.view().anschlag_text == "168.0");
+    // The display ignores changes below 0.1 mm (as in Python), so it may
+    // keep a value read during the movement that is up to 0.1 mm short of
+    // the final 100 mm (depends on thread timing, e.g. on Windows).
+    h.wait_for("stop at 100 mm", |c, _| {
+        c.model().snapshot().length == 8000 && (c.model().length_mm() - 100.0).abs() < 0.1
+    });
+    let shown = h.ctrl.model().length_mm();
+    assert_eq!(h.ctrl.view().anschlag_text, format!("{:.1}", shown + 68.0));
     h.ctrl.input(UiInput::SelectEdit(EditTarget::StopPosition));
     h.keys("500");
     assert_eq!(h.ctrl.view().anschlag_text, "500");
     h.keys("\n");
-    assert!((h.ctrl.model().stop_offset() - 400.0).abs() < 1e-9);
+    assert!((h.ctrl.model().stop_offset() - (500.0 - shown)).abs() < 1e-9);
     assert_eq!(h.ctrl.view().anschlag_text, "500.0");
 }
 
