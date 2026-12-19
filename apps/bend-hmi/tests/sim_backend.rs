@@ -311,6 +311,10 @@ fn remote_start_is_refused_while_settings_or_a_dialog_is_open() {
     h.ctrl.input(UiInput::DismissBanner);
     h.keys("CCCCC");
     h.wait_for("inhibited", |c, _| c.model().snapshot().start_inhibited);
+    // A new press needs the previous one (50 ms) released first.
+    h.wait_for("remote START released", |c, _| {
+        !c.model().snapshot().remote_start
+    });
     h.ctrl.input(UiInput::Sim(SimAction::RemoteStart));
     h.wait_for("rejection on the settings page", |c, _| {
         c.view().banner_text == "Start abgelehnt: Einstellungen oder Dialog geöffnet"
@@ -320,7 +324,10 @@ fn remote_start_is_refused_while_settings_or_a_dialog_is_open() {
 
     // Back on the main page: the remote START works, STOP as always.
     h.ctrl.input(UiInput::SettingsDone);
-    h.wait_for("released", |c, _| !c.model().snapshot().start_inhibited);
+    h.wait_for("released", |c, _| {
+        let s = c.model().snapshot();
+        !s.start_inhibited && !s.remote_start
+    });
     h.ctrl.input(UiInput::Sim(SimAction::RemoteStart));
     h.wait_for("remote start", |_, sim| sim.relays() == Relays::Up);
     // Opening the settings page during the bend does not stop it ...
