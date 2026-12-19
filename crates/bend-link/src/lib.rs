@@ -19,6 +19,13 @@
 //! with back-off. The MCU itself switches the relays off when the
 //! heartbeat is missing, so a dead host never leaves the machine moving.
 //!
+//! An operator stop is repeated with every heartbeat until a status shows
+//! the MCU idle, survives a reconnect (a stop requested while the link is
+//! down is the first frame of the next connection), and a bend that was
+//! running when the host lost the link is stopped by the host as well. An
+//! MCU restart with the connection kept open is detected (uptime going
+//! backwards) and parameters and target are sent again.
+//!
 //! The control path runs on the MCU; this crate is supervision and
 //! display only and may allocate.
 

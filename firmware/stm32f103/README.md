@@ -22,6 +22,7 @@ Verbindung (`bend-proto`).
 | Verbindungsüberwachung | Nach dem ersten gültigen Telegramm: > 200 ms kein gültiges Telegramm → Relais aus, Fehler „Verbindung zur Steuerung verloren“ (muss quittiert werden). |
 | Watchdog | IWDG ≈ 100 ms, wird nur aus der Hauptschleife gefüttert und nur, wenn der 10-kHz-Takt läuft. Nach einem Watchdog-Reset meldet die Firmware den Fehler „Watchdog ausgelöst“. |
 | Panic | Interrupts aus, Relais aus (direkter Registerzugriff), warten auf den Watchdog-Reset. |
+| HardFault / unbehandelter Interrupt | Relais sofort aus (direkter Registerzugriff), beim Default-Handler zusätzlich Interrupts aus; warten auf den Watchdog-Reset. |
 | Status | Alle 5 ms ein Statustelegramm (Winkel, Länge, Relais, Phase, Fehler, Eingänge, Empfangsfehler); Ereignisse (`Finished`, `StartRejected`, `CommandRejected`, `Hello`) direkt davor. |
 
 Die gesamte Entscheidungslogik steckt in der Bibliothek

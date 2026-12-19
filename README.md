@@ -168,7 +168,17 @@ Registerzugriff abschaltet. Der Pi ist nur noch Bedienoberfläche: Er schickt
 Parameter und Befehle und bekommt alle 5 ms ein Statustelegramm. Fehlt der
 Heartbeat des Pi länger als 200 ms, schaltet der STM32 die Relais ab und
 meldet „Verbindung zur Steuerung verloren“. Der unabhängige Watchdog (IWDG,
-≈ 100 ms) wird nur gefüttert, solange der Steuertakt läuft.
+≈ 100 ms) wird nur gefüttert, solange der Steuertakt läuft; Panic, HardFault
+und unbehandelte Interrupts schalten die Relais sofort ab.
+
+Der STOPP-Befehl der HMI wird mit jedem Heartbeat wiederholt, bis ein
+Statustelegramm die Steuerung im Ruhezustand mit abgefallenen Relais zeigt –
+ein einzelnes gestörtes Telegramm geht so nicht verloren. Ein STOPP während
+einer Verbindungsunterbrechung wird beim Wiederaufbau als erstes gesendet;
+verliert der Pi die Verbindung während einer Biegung, stoppt er sie
+ebenfalls. Startet der STM32 neu, ohne dass die Verbindung abreißt (Reset,
+Unterspannung, Watchdog), erkennt der Pi das an der Laufzeit, sendet
+Parameter und Sollwinkel erneut und meldet „Steuerung wurde neu gestartet“.
 
 Verbindung wahlweise per UART (GPIO14/15 ↔ PA3/PA2, 921 600 Bd, Standard)
 oder USB-CDC (`/dev/bend-mcu`). Details, Pinbelegung, Pegelwandler und

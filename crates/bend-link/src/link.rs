@@ -10,6 +10,22 @@
 //! generation and wakes the link thread, which writes `Stop` before it
 //! handles any further queued command. Starts queued before that stop are
 //! dropped (reported as [`MachineEvent::CommandRejected`]).
+//!
+//! A stop request is never discarded: the protocol has no acknowledgement,
+//! so `Stop` is repeated with every heartbeat until a status frame received
+//! at least one heartbeat period after the first send shows the MCU idle
+//! with both relays off. A stop requested while the link is down stays
+//! pending and is the first frame of the next connection. When the host
+//! loses an established link while the last reported phase was a running
+//! bend, it requests a stop itself (best effort on the old connection,
+//! then repeated on the next one).
+//!
+//! An MCU restart without a broken connection (reset button, brown-out,
+//! watchdog) is recognised by its uptime going backwards, or by
+//! `params_set` turning false; parameters and target are then sent again.
+//! The `SetParams` the host sends by itself (session start, restart) is
+//! repeated when the MCU rejects it (a bend still running) or does not
+//! confirm it, as soon as the MCU is idle.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -19,10 +35,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use bend_api::{Backend, Cmd, Machine, MachineEvent, MachineParams, Snapshot};
+use bend_api::{Backend, Cmd, Machine, MachineEvent, MachineParams, Relays, Snapshot};
 use bend_proto::{
-    FrameError, FrameReader, HEARTBEAT_PERIOD_MS, HostMsg, LinkParams, MAX_FRAME, McuMsg,
-    PROTO_VERSION, Status,
+    FrameError, FrameReader, HEARTBEAT_PERIOD_MS, HostMsg, MAX_FRAME, McuMsg, PROTO_VERSION, Status,
 };
 
 use crate::map::{apply_status, host_msg, link_params};
@@ -88,6 +103,12 @@ enum Input {
     },
     /// The reader of connection `conn` ended.
     ReaderDone { conn: u64, reason: String },
+    /// The MCU on connection `conn` restarted (uptime went backwards or
+    /// `params_set` turned false).
+    McuRestarted { conn: u64 },
+    /// The MCU on connection `conn` rejected a `SetParams` the host sent
+    /// by itself.
+    AutoParamsRejected { conn: u64 },
 }
 
 struct LinkState {
@@ -96,6 +117,13 @@ struct LinkState {
     last_status: Option<Instant>,
     /// Last command sent that the MCU may answer with `CommandRejected`.
     last_rejectable: Option<Cmd>,
+    /// `last_rejectable` was sent by the link itself (not by the HMI).
+    last_rejectable_auto: bool,
+    /// Arrival of the last real status frame of the current connection
+    /// (unlike `last_status`, never set by the handshake).
+    status_rx: Option<Instant>,
+    /// `params_set` of that status frame.
+    mcu_params_set: bool,
 }
 
 #[derive(Default)]
@@ -199,6 +227,9 @@ impl McuLink {
                 },
                 last_status: None,
                 last_rejectable: None,
+                last_rejectable_auto: false,
+                status_rx: None,
+                mcu_params_set: false,
             }),
             events: Mutex::new(EventQueue::default()),
             stop_gen: AtomicU64::new(0),
@@ -214,9 +245,12 @@ impl McuLink {
             shared: shared.clone(),
             rx,
             tx: tx.clone(),
-            params: link_params(&params),
+            params,
             target: None,
             sent_stop_gen: 0,
+            stop_unconfirmed: None,
+            params_pending: None,
+            params_retry: None,
             conn: 0,
             hb_seq: 0,
             reported_open: false,
@@ -317,9 +351,19 @@ struct LinkThread<C> {
     shared: Arc<Shared>,
     rx: Receiver<Input>,
     tx: Sender<Input>,
-    params: LinkParams,
+    params: MachineParams,
     target: Option<i64>,
     sent_stop_gen: u64,
+    /// A stop was sent (first send at this instant, reset on every new
+    /// connection) and no status has confirmed it yet: repeated with
+    /// every heartbeat.
+    stop_unconfirmed: Option<Instant>,
+    /// An automatic `SetParams` was sent at this instant and is not yet
+    /// confirmed by a status with `params_set`.
+    params_pending: Option<Instant>,
+    /// An automatic `SetParams` must be sent again once a status received
+    /// after this instant shows the MCU idle.
+    params_retry: Option<Instant>,
     conn: u64,
     hb_seq: u16,
     reported_open: bool,
@@ -371,6 +415,8 @@ impl<C: Connector> LinkThread<C> {
             accepted: accepted.clone(),
             frames: FrameReader::new(),
             prev_status: None,
+            prev_uptime_us: None,
+            seen_params_set: false,
             last_error_diag: None,
         };
         let handle = match thread::Builder::new()
@@ -386,6 +432,9 @@ impl<C: Connector> LinkThread<C> {
         };
         let mut up = false;
         let end = self.session(&mut *writer, id, &accepted, &mut up);
+        if matches!(end, End::Lost) && up {
+            self.stop_on_lost(&mut *writer);
+        }
         stop.store(true, Ordering::SeqCst);
         drop(writer);
         if handle.join().is_err() {
@@ -405,14 +454,102 @@ impl<C: Connector> LinkThread<C> {
     }
 
     /// Writes `Stop` if [`Machine::send`] requested one since the last
-    /// check.
+    /// check. The stop then counts as unconfirmed (and is repeated) until
+    /// a status shows the MCU idle; if the write fails it stays
+    /// unconfirmed and goes out on the next connection.
     fn flush_stop(&mut self, w: &mut dyn Write) -> io::Result<()> {
         let g = self.shared.stop_gen.load(Ordering::SeqCst);
         if g != self.sent_stop_gen {
             self.sent_stop_gen = g;
+            self.stop_unconfirmed = Some(Instant::now());
             send_msg(w, &HostMsg::Stop)?;
         }
         Ok(())
+    }
+
+    /// Repeats `Stop` while a stop is unconfirmed.
+    fn repeat_stop(&mut self, w: &mut dyn Write) -> io::Result<()> {
+        if self.stop_unconfirmed.is_some() {
+            send_msg(w, &HostMsg::Stop)?;
+        }
+        Ok(())
+    }
+
+    /// An established session was lost. If a stop is pending, or the last
+    /// reported phase was a running bend (which the host can no longer
+    /// supervise), a stop is requested and written best effort on the old
+    /// connection; it stays unconfirmed and is repeated on the next one.
+    fn stop_on_lost(&mut self, w: &mut dyn Write) {
+        let active = lock(&self.shared.state).snap.phase.is_active();
+        let requested = self.shared.stop_gen.load(Ordering::SeqCst) != self.sent_stop_gen
+            || self.stop_unconfirmed.is_some();
+        if active && !requested {
+            self.shared.stop_gen.fetch_add(1, Ordering::SeqCst);
+            self.shared
+                .diag("Laufende Biegung wird wegen Verbindungsverlust gestoppt");
+        }
+        let _ = self.flush_stop(w).and_then(|()| self.repeat_stop(w));
+    }
+
+    /// Sends `SetParams` on behalf of the link itself (session start, MCU
+    /// restart, retry): tracked until a status confirms it.
+    fn send_auto_params(&mut self, w: &mut dyn Write) -> io::Result<()> {
+        {
+            let mut s = lock(&self.shared.state);
+            s.last_rejectable = Some(Cmd::SetParams(self.params));
+            s.last_rejectable_auto = true;
+        }
+        self.params_pending = Some(Instant::now());
+        self.params_retry = None;
+        send_msg(w, &HostMsg::SetParams(link_params(&self.params)))
+    }
+
+    /// Sends parameters and target again (session start, MCU restart).
+    fn send_params_and_target(&mut self, w: &mut dyn Write) -> io::Result<()> {
+        self.send_auto_params(w)?;
+        if let Some(target) = self.target {
+            send_msg(w, &HostMsg::SetTarget { target })?;
+        }
+        Ok(())
+    }
+
+    /// Checks pending stop / parameter confirmations against the latest
+    /// status and repeats what is still due. Called once per heartbeat.
+    fn supervise(&mut self, w: &mut dyn Write) -> io::Result<()> {
+        let (status_rx, idle, params_set) = {
+            let s = lock(&self.shared.state);
+            (
+                s.status_rx,
+                !s.snap.phase.is_active() && s.snap.relays == Relays::Off,
+                s.mcu_params_set,
+            )
+        };
+        let settle = self.cfg.heartbeat_period;
+        // A status received at least one heartbeat period after `t` was
+        // produced after the MCU processed what was sent at `t`.
+        let fresh = |t: Instant| status_rx.is_some_and(|r| r >= later(t, settle));
+        if let Some(t) = self.stop_unconfirmed
+            && fresh(t)
+            && idle
+        {
+            self.stop_unconfirmed = None;
+        }
+        if let Some(t) = self.params_pending
+            && fresh(t)
+        {
+            self.params_pending = None;
+            if !params_set {
+                // Frame lost or MCU restarted meanwhile: send again.
+                self.params_retry = Some(t);
+            }
+        }
+        if let Some(t) = self.params_retry
+            && status_rx.is_some_and(|r| r > t)
+            && idle
+        {
+            self.send_auto_params(w)?;
+        }
+        self.repeat_stop(w)
     }
 
     fn set_target(&mut self, t: i64) {
@@ -423,7 +560,7 @@ impl<C: Connector> LinkThread<C> {
     /// A command while no session is established.
     fn handle_offline(&mut self, cmd: Cmd) {
         match cmd {
-            Cmd::SetParams(p) => self.params = link_params(&p),
+            Cmd::SetParams(p) => self.params = p,
             Cmd::SetTarget(t) => self.set_target(t),
             Cmd::Stop => {}
             other => self.shared.push_event(MachineEvent::CommandRejected(other)),
@@ -433,7 +570,7 @@ impl<C: Connector> LinkThread<C> {
     /// A command during an established session.
     fn handle_online(&mut self, w: &mut dyn Write, cmd: Cmd, stop_gen: u64) -> io::Result<()> {
         match cmd {
-            Cmd::SetParams(p) => self.params = link_params(&p),
+            Cmd::SetParams(p) => self.params = p,
             Cmd::SetTarget(t) => self.set_target(t),
             // Queued before an operator stop: must not run.
             Cmd::Start if stop_gen < self.sent_stop_gen => {
@@ -448,8 +585,19 @@ impl<C: Connector> LinkThread<C> {
             self.shared.push_event(MachineEvent::CommandRejected(cmd));
             return Ok(());
         };
-        if !matches!(cmd, Cmd::Start | Cmd::Stop) {
-            lock(&self.shared.state).last_rejectable = Some(cmd);
+        if cmd == Cmd::Start && self.stop_unconfirmed.take().is_some() {
+            // A start requested after the stop supersedes it: the stop
+            // must not be repeated into the new bend. It goes out once
+            // more right before the start (the MCU handles frames in
+            // order), so a lost stop frame still ends the old bend.
+            send_msg(w, &HostMsg::Stop)?;
+        }
+        // Only these can be answered with `CommandRejected`; `SetTarget`
+        // and `ZeroLength` never are, so they must not take the slot.
+        if matches!(cmd, Cmd::SetParams(_) | Cmd::ZeroAngle | Cmd::Acknowledge) {
+            let mut s = lock(&self.shared.state);
+            s.last_rejectable = Some(cmd);
+            s.last_rejectable_auto = false;
         }
         send_msg(w, &msg)
     }
@@ -458,8 +606,10 @@ impl<C: Connector> LinkThread<C> {
     fn wait_offline(&mut self, d: Duration) {
         let until = later(Instant::now(), d);
         loop {
-            // Nothing to send a stop to; the MCU stops on its own.
-            self.sent_stop_gen = self.shared.stop_gen.load(Ordering::SeqCst);
+            // A stop requested now stays pending (`stop_gen` is not
+            // consumed here): the next connection sends it first. The MCU
+            // may still be running if the link comes back before its own
+            // heartbeat timeout.
             if self.shared.shutting_down() {
                 return;
             }
@@ -480,6 +630,10 @@ impl<C: Connector> LinkThread<C> {
         let start = Instant::now();
         let give_up = later(start, self.cfg.hello_timeout);
         let mut next_hello = start;
+        if self.stop_unconfirmed.is_some() {
+            // Confirmation must come from a status of this connection.
+            self.stop_unconfirmed = Some(start);
+        }
         loop {
             if self.shared.shutting_down() {
                 let _ = send_msg(w, &HostMsg::Stop);
@@ -500,12 +654,15 @@ impl<C: Connector> LinkThread<C> {
                 return Err(End::Failed);
             }
             if now >= next_hello {
-                if let Err(e) = send_msg(
-                    w,
-                    &HostMsg::Hello {
-                        proto: PROTO_VERSION,
-                    },
-                ) {
+                // An unconfirmed stop goes out before every `Hello`.
+                if let Err(e) = self.repeat_stop(w).and_then(|()| {
+                    send_msg(
+                        w,
+                        &HostMsg::Hello {
+                            proto: PROTO_VERSION,
+                        },
+                    )
+                }) {
                     self.write_failed(&e);
                     return Err(End::Failed);
                 }
@@ -555,14 +712,16 @@ impl<C: Connector> LinkThread<C> {
             // Grace period for the first status frame.
             s.last_status = Some(now);
             s.last_rejectable = None;
+            s.last_rejectable_auto = false;
+            s.status_rx = None;
+            s.mcu_params_set = false;
         });
         accepted.store(true, Ordering::SeqCst);
-        if let Err(e) = send_msg(w, &HostMsg::SetParams(self.params)) {
-            return self.write_failed(&e);
-        }
-        if let Some(target) = self.target
-            && let Err(e) = send_msg(w, &HostMsg::SetTarget { target })
-        {
+        // A stop still pending goes before the parameters.
+        let r = self
+            .flush_stop(w)
+            .and_then(|()| self.send_params_and_target(w));
+        if let Err(e) = r {
             return self.write_failed(&e);
         }
         self.shared.update(|s| s.snap.link_ok = true);
@@ -582,7 +741,10 @@ impl<C: Connector> LinkThread<C> {
             }
             let now = Instant::now();
             if now >= next_hb {
-                if let Err(e) = send_msg(w, &HostMsg::Heartbeat { seq: self.hb_seq }) {
+                let r = self
+                    .supervise(w)
+                    .and_then(|()| send_msg(w, &HostMsg::Heartbeat { seq: self.hb_seq }));
+                if let Err(e) = r {
                     return self.write_failed(&e);
                 }
                 self.hb_seq = self.hb_seq.wrapping_add(1);
@@ -616,6 +778,27 @@ impl<C: Connector> LinkThread<C> {
                         .diag(format!("Verbindung zur Steuerung unterbrochen: {reason}"));
                     return End::Lost;
                 }
+                Ok(Input::McuRestarted { conn }) if conn == id => {
+                    self.shared.diag(
+                        "Steuerung wurde neu gestartet – Winkel neu nullen, \
+                         ggf. Fehler quittieren",
+                    );
+                    let r = self
+                        .flush_stop(w)
+                        .and_then(|()| self.repeat_stop(w))
+                        .and_then(|()| self.send_params_and_target(w));
+                    if let Err(e) = r {
+                        return self.write_failed(&e);
+                    }
+                }
+                Ok(Input::AutoParamsRejected { conn }) if conn == id => {
+                    self.params_pending = None;
+                    self.params_retry = Some(Instant::now());
+                    self.shared.diag(
+                        "Steuerung hat die Parameter abgelehnt (Biegung läuft) – \
+                         sie werden nach dem Ende erneut gesendet",
+                    );
+                }
                 Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return End::Shutdown,
             }
@@ -634,6 +817,11 @@ struct ReaderThread {
     accepted: Arc<AtomicBool>,
     frames: FrameReader,
     prev_status: Option<(Instant, u16)>,
+    /// `uptime_us` of the previous status frame.
+    prev_uptime_us: Option<u64>,
+    /// A status of this connection (since the last restart) had
+    /// `params_set`.
+    seen_params_set: bool,
     last_error_diag: Option<Instant>,
 }
 
@@ -693,8 +881,15 @@ impl ReaderThread {
             McuMsg::Finished(r) => self.shared.push_event(MachineEvent::Finished(r)),
             McuMsg::StartRejected(e) => self.shared.push_event(MachineEvent::StartRejected(e)),
             McuMsg::CommandRejected => {
-                let cmd = lock(&self.shared.state).last_rejectable;
+                let (cmd, auto) = {
+                    let s = lock(&self.shared.state);
+                    (s.last_rejectable, s.last_rejectable_auto)
+                };
                 match cmd {
+                    // Sent by the link itself: retried, not an HMI event.
+                    Some(Cmd::SetParams(_)) if auto => {
+                        let _ = self.tx.send(Input::AutoParamsRejected { conn: self.conn });
+                    }
                     Some(c) => self.shared.push_event(MachineEvent::CommandRejected(c)),
                     None => self.shared.diag("Steuerung hat einen Befehl abgelehnt"),
                 }
@@ -703,6 +898,16 @@ impl ReaderThread {
     }
 
     fn status(&mut self, st: &Status, now: Instant) {
+        let restarted = self.prev_uptime_us.is_some_and(|u| st.uptime_us < u)
+            || (self.seen_params_set && !st.params_set);
+        self.prev_uptime_us = Some(st.uptime_us);
+        if restarted {
+            // Sequence numbers start again: not lost frames.
+            self.prev_status = None;
+            self.seen_params_set = false;
+            let _ = self.tx.send(Input::McuRestarted { conn: self.conn });
+        }
+        self.seen_params_set |= st.params_set;
         let mut gap_us = None;
         if let Some((t, prev_seq)) = self.prev_status {
             gap_us = Some(u32::try_from(now.duration_since(t).as_micros()).unwrap_or(u32::MAX));
@@ -718,6 +923,8 @@ impl ReaderThread {
         self.shared.update(|s| {
             apply_status(&mut s.snap, st);
             s.last_status = Some(now);
+            s.status_rx = Some(now);
+            s.mcu_params_set = st.params_set;
             if let Some(g) = gap_us {
                 s.snap.max_latency_us = s.snap.max_latency_us.max(g);
             }

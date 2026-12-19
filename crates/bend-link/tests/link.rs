@@ -376,3 +376,211 @@ fn missing_serial_port_is_reported_once_and_retried() {
     link.shutdown();
     assert!(t.elapsed() < Duration::from_secs(2));
 }
+
+#[test]
+fn lost_stop_frame_is_repeated_until_confirmed() {
+    let mut r = rig(FakeConfig::default(), link_config());
+    up(&mut r);
+    prepare(&mut r, 4000);
+    r.link.send(Cmd::Start);
+    assert!(wait_snapshot(&r.link, SOON, |s| s.phase
+        == PhaseKind::MovingUp
+        && s.angle > 50));
+    // The first `Stop` frame is lost on the line.
+    r.fake.drop_stops(1);
+    let t = Instant::now();
+    r.link.send(Cmd::Stop);
+    let e = r
+        .events
+        .wait_for(&r.link, SOON, |e| matches!(e, MachineEvent::Finished(_)));
+    assert_eq!(e, Some(MachineEvent::Finished(BendResult::Stopped)));
+    // Repeated with the next heartbeat (50 ms), with slack for slow CI.
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    let v = r.fake.view();
+    assert_eq!(v.dropped_stops, 1);
+    assert_eq!(v.relays, Relays::Off);
+    // Once a status confirms the stop, it is no longer repeated.
+    assert!(wait_until(SOON, || {
+        let n = r.fake.view().stops;
+        thread::sleep(Duration::from_millis(300));
+        r.fake.view().stops == n
+    }));
+}
+
+#[test]
+fn start_right_after_stop_is_not_cancelled_by_stop_repeats() {
+    let mut r = rig(FakeConfig::default(), link_config());
+    up(&mut r);
+    prepare(&mut r, 4000);
+    r.link.send(Cmd::Start);
+    assert!(wait_snapshot(&r.link, SOON, |s| s.phase
+        == PhaseKind::MovingUp
+        && s.angle > 50));
+    r.link.send(Cmd::Stop);
+    r.link.send(Cmd::Start);
+    let e = r
+        .events
+        .wait_for(&r.link, SOON, |e| matches!(e, MachineEvent::Finished(_)));
+    assert_eq!(e, Some(MachineEvent::Finished(BendResult::Stopped)));
+    // The new bend keeps running (a full move takes ~2 s).
+    thread::sleep(Duration::from_millis(300));
+    assert!(r.link.snapshot().phase.is_active());
+    assert_eq!(r.fake.view().relays, Relays::Up);
+    let all = r.events.all(&r.link).to_vec();
+    assert!(
+        !all.iter().any(|e| matches!(e, MachineEvent::Finished(_))),
+        "{all:?}"
+    );
+    let log = r.fake.log();
+    let last_stop = log.iter().rposition(|m| *m == HostMsg::Stop);
+    let last_start = log
+        .iter()
+        .rposition(|m| *m == HostMsg::Start { target: 4000 });
+    assert!(last_stop < last_start, "{log:?}");
+    r.link.send(Cmd::Stop);
+    assert!(
+        r.events
+            .wait_for(&r.link, SOON, |e| *e
+                == MachineEvent::Finished(BendResult::Stopped))
+            .is_some()
+    );
+}
+
+#[test]
+fn stop_pressed_while_link_is_down_is_sent_on_reconnect() {
+    let cfg = LinkConfig {
+        status_timeout: Duration::from_millis(100),
+        backoff_min: Duration::from_millis(300),
+        ..LinkConfig::default()
+    };
+    let mut r = rig(FakeConfig::default(), cfg);
+    up(&mut r);
+    // MCU → host stalls: the host gives the link up.
+    r.fake.pause_status(true);
+    let e = r
+        .events
+        .wait_for(&r.link, SOON, |e| *e == MachineEvent::LinkDown);
+    assert_eq!(e, Some(MachineEvent::LinkDown));
+    // STOP during the reconnect back-off must not be discarded.
+    r.link.send(Cmd::Stop);
+    thread::sleep(Duration::from_millis(400));
+    let (fake2, _ctl2) = attach(&r.feed, FakeConfig::default());
+    up(&mut r);
+    let log = fake2.log();
+    assert_eq!(log.first(), Some(&HostMsg::Stop), "{log:?}");
+    assert!(log.contains(&HostMsg::Hello {
+        proto: PROTO_VERSION
+    }));
+}
+
+#[test]
+fn link_lost_during_a_bend_stops_the_mcu() {
+    let cfg = LinkConfig {
+        status_timeout: Duration::from_millis(100),
+        ..LinkConfig::default()
+    };
+    let mut r = rig(FakeConfig::default(), cfg);
+    up(&mut r);
+    prepare(&mut r, 4000);
+    r.link.send(Cmd::Start);
+    assert!(wait_snapshot(&r.link, SOON, |s| s.relays == Relays::Up));
+    // MCU → host stalls; heartbeats still reach the MCU, so it would
+    // keep running on its own.
+    r.fake.pause_status(true);
+    let e = r
+        .events
+        .wait_for(&r.link, SOON, |e| *e == MachineEvent::LinkDown);
+    assert_eq!(e, Some(MachineEvent::LinkDown));
+    let all = r.events.history(&r.link);
+    assert!(
+        all.iter().any(|e| is_diag(e, "wegen Verbindungsverlust")),
+        "{all:?}"
+    );
+    assert!(wait_until(SOON, || r.fake.view().relays == Relays::Off));
+    assert!(r.fake.log().contains(&HostMsg::Stop));
+    // Not confirmed on the old connection: repeated first on the next.
+    let (fake2, _ctl2) = attach(&r.feed, FakeConfig::default());
+    up(&mut r);
+    let log = fake2.log();
+    assert_eq!(log.first(), Some(&HostMsg::Stop), "{log:?}");
+}
+
+#[test]
+fn mcu_restart_without_link_loss_resends_params_and_target() {
+    let mut r = rig(FakeConfig::default(), link_config());
+    up(&mut r);
+    prepare(&mut r, 400);
+    assert!(wait_until(SOON, || r.fake.view().params_set));
+    let n = r.fake.view().set_params;
+    // Let the status sequence number grow a bit first.
+    thread::sleep(Duration::from_millis(200));
+    r.fake.restart();
+    let e = r
+        .events
+        .wait_for(&r.link, SOON, |e| is_diag(e, "neu gestartet"));
+    assert!(e.is_some(), "{:?}", r.events.seen);
+    assert!(wait_until(SOON, || {
+        let v = r.fake.view();
+        v.params_set && v.set_params > n
+    }));
+    assert!(wait_until(SOON, || r
+        .fake
+        .log()
+        .iter()
+        .filter(|m| **m == HostMsg::SetTarget { target: 400 })
+        .count()
+        >= 2));
+    assert!(wait_snapshot(&r.link, SOON, |s| !s.angle_zeroed));
+    let all = r.events.history(&r.link);
+    assert!(!all.contains(&MachineEvent::LinkDown), "{all:?}");
+    assert!(r.link.snapshot().link_ok);
+    assert!(r.link.stats().status_lost < 100, "{:?}", r.link.stats());
+    // After zeroing again the machine starts normally.
+    r.link.send(Cmd::ZeroAngle);
+    assert!(wait_snapshot(&r.link, SOON, |s| s.angle_zeroed));
+    r.link.send(Cmd::Start);
+    let e = r.events.wait_for(&r.link, SOON, |e| {
+        matches!(
+            e,
+            MachineEvent::Finished(_) | MachineEvent::StartRejected(_)
+        )
+    });
+    assert_eq!(e, Some(MachineEvent::Finished(BendResult::Done)));
+}
+
+#[test]
+fn rejected_session_params_are_sent_again() {
+    let (connector, feed) = bend_link::mem::MemConnector::new();
+    let (fake, _ctl) = attach(&feed, FakeConfig::default());
+    // As if the MCU were still running a bend when the session starts.
+    fake.reject_params(1);
+    let mut link = McuLink::spawn(connector, machine_params(), link_config()).expect("spawn");
+    let mut events = Events::default();
+    assert!(
+        events
+            .wait_for(&link, SOON, |e| *e == MachineEvent::LinkUp)
+            .is_some()
+    );
+    assert!(wait_until(SOON, || fake.view().params_set));
+    let v = fake.view();
+    assert_eq!(v.rejected_params, 1);
+    assert!(v.set_params >= 2, "{v:?}");
+    let sent = fake
+        .log()
+        .iter()
+        .filter(|m| **m == HostMsg::SetParams(link_params(&machine_params())))
+        .count();
+    assert!(sent >= 2, "{:?}", fake.log());
+    let all = events.history(&link);
+    assert!(
+        all.iter().any(|e| is_diag(e, "die Parameter abgelehnt")),
+        "{all:?}"
+    );
+    // Sent by the link itself: not reported as an operator command.
+    assert!(
+        !all.iter()
+            .any(|e| matches!(e, MachineEvent::CommandRejected(Cmd::SetParams(_)))),
+        "{all:?}"
+    );
+    link.shutdown();
+}

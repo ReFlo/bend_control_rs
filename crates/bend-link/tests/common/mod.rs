@@ -4,7 +4,7 @@
 #![allow(dead_code)]
 
 use std::io::{self, Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -87,11 +87,25 @@ pub struct FakeView {
     pub params_set: bool,
     pub link_lost_count: u32,
     pub rx_errors: u32,
+    /// `Stop` frames swallowed by [`FakeMcu::drop_stops`].
+    pub dropped_stops: u32,
+    /// `SetParams` refused by [`FakeMcu::reject_params`].
+    pub rejected_params: u32,
+    /// Number of `Stop` frames handled.
+    pub stops: u32,
+    /// Number of `SetParams` frames handled (accepted or rejected).
+    pub set_params: u32,
 }
 
 struct FakeShared {
     stop: AtomicBool,
     pause_status: AtomicBool,
+    /// Swallow this many of the next `Stop` frames (lost on the line).
+    drop_stops: AtomicU32,
+    /// Refuse this many of the next `SetParams` (as while a bend runs).
+    reject_params: AtomicU32,
+    /// Reset all state with the pipe left open (MCU reset button).
+    restart: AtomicBool,
     log: Mutex<Vec<HostMsg>>,
     view: Mutex<FakeView>,
 }
@@ -110,6 +124,9 @@ impl FakeMcu {
         let shared = Arc::new(FakeShared {
             stop: AtomicBool::new(false),
             pause_status: AtomicBool::new(false),
+            drop_stops: AtomicU32::new(0),
+            reject_params: AtomicU32::new(0),
+            restart: AtomicBool::new(false),
             log: Mutex::new(Vec::new()),
             view: Mutex::new(FakeView::default()),
         });
@@ -134,6 +151,22 @@ impl FakeMcu {
     pub fn pause_status(&self, on: bool) {
         self.shared.pause_status.store(on, Ordering::SeqCst);
     }
+
+    /// The next `n` `Stop` frames are lost (not handled, not logged).
+    pub fn drop_stops(&self, n: u32) {
+        self.shared.drop_stops.store(n, Ordering::SeqCst);
+    }
+
+    /// The next `n` `SetParams` are refused with `CommandRejected`.
+    pub fn reject_params(&self, n: u32) {
+        self.shared.reject_params.store(n, Ordering::SeqCst);
+    }
+
+    /// Resets the fake MCU as by its reset button: all state (parameters,
+    /// zeroing, uptime, status sequence) starts again, the pipe stays open.
+    pub fn restart(&self) {
+        self.shared.restart.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Drop for FakeMcu {
@@ -157,7 +190,7 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
         mut writer,
     } = end;
     let mut seq = BendSequencer::new(seq_params());
-    let t0 = Instant::now();
+    let mut t0 = Instant::now();
     let mut frames = FrameReader::new();
     let mut buf = [0u8; 256];
     let mut angle: i64 = 0;
@@ -172,9 +205,26 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
     let mut length_zeroed = false;
     let mut rx_errors: u32 = 0;
     let mut link_lost_count = 0;
+    let mut dropped_stops = 0;
+    let mut rejected_params = 0;
+    let mut stops = 0;
+    let mut set_params = 0;
     let mut out: Vec<McuMsg> = Vec::new();
 
     while !sh.stop.load(Ordering::SeqCst) {
+        if sh.restart.swap(false, Ordering::SeqCst) {
+            seq = BendSequencer::new(seq_params());
+            t0 = Instant::now();
+            angle = 0;
+            length = 0;
+            frac_us = 0;
+            last_us = 0;
+            next_status_us = 0;
+            status_seq = 0;
+            params_set = false;
+            length_zeroed = false;
+            out.clear();
+        }
         let mut msgs = Vec::new();
         match reader.read(&mut buf) {
             Ok(0) => break,
@@ -194,6 +244,16 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
         let now_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         for m in msgs {
+            if m == HostMsg::Stop
+                && sh
+                    .drop_stops
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+            {
+                // Lost on the line: as if never sent.
+                dropped_stops += 1;
+                continue;
+            }
             last_rx = Instant::now();
             link_alive = true;
             if !matches!(m, HostMsg::Heartbeat { .. }) {
@@ -206,7 +266,15 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
                 }),
                 HostMsg::Heartbeat { .. } | HostMsg::SetTarget { .. } => {}
                 HostMsg::SetParams(lp) => {
-                    if seq.set_params(lp.seq) {
+                    set_params += 1;
+                    if sh
+                        .reject_params
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                        .is_ok()
+                    {
+                        rejected_params += 1;
+                        out.push(McuMsg::CommandRejected);
+                    } else if seq.set_params(lp.seq) {
                         params_set = true;
                     } else {
                         out.push(McuMsg::CommandRejected);
@@ -218,6 +286,7 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
                     }
                 }
                 HostMsg::Stop => {
+                    stops += 1;
                     if let Some(r) = seq.stop() {
                         out.push(McuMsg::Finished(r));
                     }
@@ -318,6 +387,10 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
             params_set,
             link_lost_count,
             rx_errors,
+            dropped_stops,
+            rejected_params,
+            stops,
+            set_params,
         };
         if !ok {
             break;

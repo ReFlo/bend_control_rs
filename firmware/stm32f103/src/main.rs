@@ -10,7 +10,8 @@
 //! * The Raspberry Pi talks to the firmware over USART2 (feature `uart`,
 //!   default) or USB CDC-ACM (feature `usb`) with the `bend-proto` frames.
 //! * The independent watchdog (≈100 ms) is fed by the main loop only while
-//!   the control tick runs; the panic handler switches the relays off.
+//!   the control tick runs; the panic, HardFault and default handlers
+//!   switch the relays off.
 //!
 //! All decisions are made in `bend_mcu::Controller`, which is unit-tested
 //! on the PC; this crate only connects it to the hardware.
@@ -32,6 +33,7 @@ use core::sync::atomic::Ordering;
 
 use bend_core::BendResult;
 use bend_mcu::Controller;
+use cortex_m_rt::{ExceptionFrame, exception};
 use embassy_executor::Spawner;
 use embassy_stm32::gpio::{AfioRemap, AfioRemapBool, Input, Level, Output, Pull, Speed};
 use embassy_stm32::interrupt::{self, InterruptExt, Priority};
@@ -171,6 +173,31 @@ fn clock_config() -> embassy_stm32::Config {
     config.rcc.apb2_pre = APBPrescaler::DIV1;
     config.bdma_interrupt_priority = Priority::P6;
     config
+}
+
+/// Hard fault (stack overflow, bus fault, escalated MemManage / UsageFault,
+/// ...): relays off at once, then wait for the watchdog reset. Runs at
+/// priority -1, so neither the tick nor the STOP interrupt can switch a
+/// relay on again. Without this handler cortex-m-rt's default `loop {}`
+/// would keep the relays in their last state until the IWDG fires.
+#[exception]
+unsafe fn HardFault(_frame: &ExceptionFrame) -> ! {
+    control::relays_off();
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Any interrupt or exception without a handler of its own: interrupts
+/// off (so the tick cannot drive the relays again), relays off, wait for
+/// the watchdog reset.
+#[exception]
+unsafe fn DefaultHandler(_irqn: i16) -> ! {
+    cortex_m::interrupt::disable();
+    control::relays_off();
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 /// Relays off, interrupts off, wait for the watchdog reset.
