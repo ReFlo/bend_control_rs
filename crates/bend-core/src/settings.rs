@@ -32,6 +32,10 @@ pub mod defaults {
     pub const MAX_MOVE_TIME_S: f64 = 30.0;
     /// Minimum time with both relays off before reversing, in ms.
     pub const REVERSE_DEADTIME_MS: f64 = 50.0;
+    /// Smallest accepted `reverse_deadtime_ms`; smaller values are refused
+    /// with a warning and replaced by [`REVERSE_DEADTIME_MS`]. Matches
+    /// [`crate::sequencer::MIN_REVERSE_DEADTIME_US`].
+    pub const MIN_REVERSE_DEADTIME_MS: f64 = 50.0;
     /// Abort when the angle exceeds `max_angle` by this many degrees.
     pub const OVERTRAVEL_MARGIN_DEG: f64 = 5.0;
     /// Abort when the beam moves this many degrees against the commanded
@@ -241,11 +245,11 @@ impl Settings {
                 non_negative,
             ),
             max_move_time_s: opt("max_move_time_s", defaults::MAX_MOVE_TIME_S, positive),
-            reverse_deadtime_ms: opt(
-                "reverse_deadtime_ms",
-                defaults::REVERSE_DEADTIME_MS,
-                non_negative,
-            ),
+            // Hard safety limit: the dead time before reversing cannot be
+            // configured below 50 ms.
+            reverse_deadtime_ms: opt("reverse_deadtime_ms", defaults::REVERSE_DEADTIME_MS, |v| {
+                v >= defaults::MIN_REVERSE_DEADTIME_MS
+            }),
             angle_invert: false,
             length_invert: false,
             backend: Backend::Gpio,
@@ -425,6 +429,34 @@ mod tests {
         ] {
             assert!(w.contains(&k), "no warning for {k}: {w:?}");
         }
+    }
+
+    #[test]
+    fn reverse_deadtime_below_minimum_is_refused() {
+        for raw in ["0", "10", "49.9", "-5"] {
+            let mut kv = base();
+            kv.extend([("reverse_deadtime_ms", raw), ("dwell_s", "0")]);
+            let (s, w) = load(&kv);
+            let s = s.unwrap();
+            assert_eq!(
+                s.reverse_deadtime_ms,
+                defaults::REVERSE_DEADTIME_MS,
+                "{raw}"
+            );
+            assert!(w.contains(&"reverse_deadtime_ms"), "{raw}: {w:?}");
+            let p = s.machine_params().seq;
+            assert!(p.reverse_deadtime_us >= crate::sequencer::MIN_REVERSE_DEADTIME_US);
+            assert!(p.is_safe());
+        }
+        let mut kv = base();
+        kv.push(("reverse_deadtime_ms", "50"));
+        let (s, w) = load(&kv);
+        assert!(w.is_empty(), "{w:?}");
+        assert_eq!(s.unwrap().machine_params().seq.reverse_deadtime_us, 50_000);
+        let mut kv = base();
+        kv.push(("reverse_deadtime_ms", "120"));
+        let s = load(&kv).0.unwrap();
+        assert_eq!(s.machine_params().seq.reverse_deadtime_us, 120_000);
     }
 
     #[test]

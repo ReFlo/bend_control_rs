@@ -47,6 +47,7 @@ mod linux;
 pub use linux::{
     GpioOptions, IoOptions, LinuxIo, LinuxRelayKill, LinuxWaker, block_shutdown_signals,
     monotonic_us, relays_off_standalone, spawn_gpio, spawn_gpio_with, startup_warnings,
+    wait_shutdown_signal,
 };
 
 pub use pins::{Bias, PinConfig, PinError, Role};

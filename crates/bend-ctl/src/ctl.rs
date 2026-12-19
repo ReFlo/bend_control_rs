@@ -109,6 +109,9 @@ pub enum CtlEvent {
     WatchdogTripped,
     /// An I/O operation failed.
     Io(IoError),
+    /// A shutdown was requested (signal / `request_shutdown`); the loop
+    /// exits now. Emitted before [`CtlEvent::Exited`].
+    ShutdownRequested,
     /// The control loop has exited; relays are off.
     Exited,
 }
@@ -120,6 +123,7 @@ impl CtlEvent {
         match self {
             CtlEvent::Started => MachineEvent::LinkUp,
             CtlEvent::Exited => MachineEvent::LinkDown,
+            CtlEvent::ShutdownRequested => MachineEvent::ShutdownRequested,
             CtlEvent::Finished(r) => MachineEvent::Finished(r),
             CtlEvent::StartRejected(e) => MachineEvent::StartRejected(e),
             CtlEvent::CommandRejected(c) => MachineEvent::CommandRejected(c),
@@ -408,6 +412,7 @@ impl<I: Io> ControlLoop<I> {
             self.write_relays(Relays::Off)?;
         }
         if shutdown {
+            self.emit(CtlEvent::ShutdownRequested);
             return Ok(Flow::Exit);
         }
 

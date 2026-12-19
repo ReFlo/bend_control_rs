@@ -13,7 +13,9 @@
 //! * Every way out of a movement (target reached, stop, fault, timeout)
 //!   switches the relays off first, like the `finally` blocks in Python.
 //! * Between up and down the relays are off for at least
-//!   `max(dwell, reverse_deadtime)`.
+//!   `max(dwell, reverse_deadtime)`, and `reverse_deadtime` is never below
+//!   [`MIN_REVERSE_DEADTIME_US`] (50 ms): [`BendSequencer::set_params`]
+//!   refuses smaller values, [`BendSequencer::new`] raises them.
 //! * Every change of direction – also across bends, e.g. a new start
 //!   right after a stop, fault or `Done` during the down movement – has
 //!   the relays off for at least `reverse_deadtime`. A start that comes
@@ -146,6 +148,12 @@ impl fmt::Display for StartError {
     }
 }
 
+/// Hard lower limit for [`SeqParams::reverse_deadtime_us`]: the relays are
+/// off for at least this long before every change of direction, whatever
+/// the configuration says. [`BendSequencer::set_params`] refuses smaller
+/// values and [`BendSequencer::new`] raises them to this limit.
+pub const MIN_REVERSE_DEADTIME_US: u64 = 50_000;
+
 /// Parameters of the sequence in counts and µs (see
 /// [`crate::Settings::machine_params`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,7 +171,8 @@ pub struct SeqParams {
     pub stall_min: i64,
     /// Maximum duration of one movement.
     pub max_move_us: u64,
-    /// Minimum time with both relays off before reversing.
+    /// Minimum time with both relays off before reversing; never less
+    /// than [`MIN_REVERSE_DEADTIME_US`].
     pub reverse_deadtime_us: u64,
     /// Largest allowed target.
     pub max_angle: i64,
@@ -179,6 +188,12 @@ impl SeqParams {
     /// Whether an angle reading is plausible at all.
     pub fn angle_plausible(&self, angle: i64) -> bool {
         angle >= self.min_plausible && angle <= self.max_angle + self.overtravel_margin
+    }
+
+    /// Whether the parameters respect the hard safety limits
+    /// (currently: `reverse_deadtime_us >= MIN_REVERSE_DEADTIME_US`).
+    pub fn is_safe(&self) -> bool {
+        self.reverse_deadtime_us >= MIN_REVERSE_DEADTIME_US
     }
 }
 
@@ -252,7 +267,11 @@ pub struct BendSequencer {
 
 impl BendSequencer {
     /// New sequencer: idle, relays off, **not zeroed**.
-    pub fn new(params: SeqParams) -> Self {
+    ///
+    /// A `reverse_deadtime_us` below [`MIN_REVERSE_DEADTIME_US`] is raised
+    /// to that limit.
+    pub fn new(mut params: SeqParams) -> Self {
+        params.reverse_deadtime_us = params.reverse_deadtime_us.max(MIN_REVERSE_DEADTIME_US);
         Self {
             params,
             phase: Phase::Idle,
@@ -271,9 +290,11 @@ impl BendSequencer {
         &self.params
     }
 
-    /// Replaces the parameters; refused (returns `false`) while a bend runs.
+    /// Replaces the parameters; refused (returns `false`) while a bend runs
+    /// and when the parameters violate a hard safety limit (see
+    /// [`SeqParams::is_safe`]).
     pub fn set_params(&mut self, params: SeqParams) -> bool {
-        if self.phase.is_active() {
+        if self.phase.is_active() || !params.is_safe() {
             return false;
         }
         self.params = params;

@@ -126,6 +126,20 @@ pub fn block_shutdown_signals() -> Result<(), OpenError> {
         .map_err(|e| OpenError::new("SIGTERM/SIGINT konnten nicht blockiert werden", e))
 }
 
+/// Waits until SIGTERM or SIGINT is pending for this thread or the process
+/// and accepts it (`sigwait`); returns the signal name.
+///
+/// For backends without a [`LinuxIo`] (`mcu`, `sim`, start-up fault
+/// screen): the signals must be blocked in every thread
+/// ([`block_shutdown_signals`] first thing in `main`), and no `LinuxIo` may
+/// be open, otherwise its `signalfd` and this call compete for them.
+pub fn wait_shutdown_signal() -> Result<&'static str, OpenError> {
+    shutdown_sigset()
+        .wait()
+        .map(Signal::as_str)
+        .map_err(|e| OpenError::new("Warten auf SIGTERM/SIGINT fehlgeschlagen", e))
+}
+
 fn nix_err(op: &'static str, e: Errno) -> IoError {
     IoError { op, code: e as i32 }
 }
@@ -704,6 +718,21 @@ mod tests {
         // Swapped wiring (UP on the higher offset).
         let v = relay_values(Relays::Up, 1, 0);
         assert_eq!((v.bits, v.mask), (0b10, 0b11));
+    }
+
+    #[test]
+    fn shutdown_signal_is_accepted_by_sigwait() {
+        // In its own thread: the blocked signal stays pending for this
+        // thread only, and sigwait takes it.
+        std::thread::spawn(|| {
+            block_shutdown_signals().unwrap();
+            nix::sys::signal::raise(Signal::SIGINT).unwrap();
+            assert_eq!(wait_shutdown_signal(), Ok("SIGINT"));
+            nix::sys::signal::raise(Signal::SIGTERM).unwrap();
+            assert_eq!(wait_shutdown_signal(), Ok("SIGTERM"));
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

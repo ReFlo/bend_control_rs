@@ -27,5 +27,7 @@ pub mod settings;
 pub mod units;
 pub mod wrap;
 
-pub use sequencer::{BendResult, BendSequencer, Phase, Relays, SeqParams, StartError};
+pub use sequencer::{
+    BendResult, BendSequencer, MIN_REVERSE_DEADTIME_US, Phase, Relays, SeqParams, StartError,
+};
 pub use settings::{MachineParams, Settings, SettingsError};

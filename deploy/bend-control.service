@@ -20,6 +20,10 @@ StartLimitBurst=5
 Type=notify
 NotifyAccess=main
 WatchdogSec=1s
+# bend-control exits with 0 only after a requested stop (SIGTERM/SIGINT);
+# a control loop that died (e.g. GPIO I/O error) gives a failure code, so
+# it is restarted. Start-up faults (bad Settings.INI, GPIO busy) keep a
+# fault page on the display instead of exiting.
 Restart=on-failure
 RestartSec=2s
 TimeoutStartSec=30s

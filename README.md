@@ -152,6 +152,14 @@ diesen Fällen gilt:
   abgebrochen, ein neuer Start ist erst nach erneutem Nullen möglich.
 * Länge: der Anschlag gilt als „nicht genullt“ und muss neu genullt werden.
 
+Zum Neu-Nullen öffnet die Oberfläche den Nullstellungs-Dialog („Biegewange
+auf Nullstellung fahren …“ bzw. „Anschlag auf Nullstellung fahren …“) von
+selbst, sobald die Nullung verloren geht (auch nach einem Neustart des
+STM32 in Variante B), ein Start als „Winkel nicht genullt“ abgelehnt wird
+oder ein Nullbefehl abgelehnt wurde (z. B. weil die Verbindung zum STM32
+noch nicht stand). Daneben geht es jederzeit über die Einstellungsseite
+(`CCCCC`, dann „Winkel nullen“ bzw. „Anschlag nullen“).
+
 ### Variante B – Raspberry Pi + STM32F103 „Blue Pill“ (Produktionsziel)
 
 Der Mikrocontroller zählt beide Encoder **in Hardware**: TIM4 (PB6/PB7,
@@ -338,7 +346,11 @@ Installation auf dem Raspberry Pi
    * `/etc/systemd/system.conf.d/bend-watchdog.conf`:
      `RuntimeWatchdogSec=10s` (systemd füttert den Hardware-Watchdog).
    * `backend` (und für Variante B `serial_port`) in
-     `/var/lib/bend-control/Settings.INI` eintragen.
+     `/var/lib/bend-control/Settings.INI` eintragen. Läuft `bend-control`
+     gerade, fragt `setup.sh`, ob der Dienst dafür gestoppt (und danach
+     wieder gestartet) werden soll – sonst würde das laufende Programm die
+     Änderung beim nächsten Speichern überschreiben; ohne Zustimmung bleibt
+     die Datei unverändert.
 5. **Neu starten:** `sudo reboot`.
 6. **Inbetriebnahme** nach der Checkliste unten – mit dem Programm im
    Vordergrund oder mit `sudo systemctl start bend-control` und
@@ -350,7 +362,10 @@ Installation auf dem Raspberry Pi
 
 Der Dienst ([`deploy/bend-control.service`](deploy/bend-control.service)):
 `Type=notify` mit `WatchdogSec=1s` (das Programm meldet sich nur, solange
-die Steuerschleife lebt), `Restart=on-failure`, läuft als Benutzer `bend`
+die Steuerschleife lebt), `Restart=on-failure` (das Programm endet nur nach
+einem angeforderten Stopp – `systemctl stop`, SIGTERM/SIGINT – mit Code 0;
+fällt die Steuerschleife aus, z. B. durch einen GPIO-Fehler, endet es mit
+einem Fehlercode und systemd startet es neu), läuft als Benutzer `bend`
 mit `LimitRTPRIO=95`, `LimitMEMLOCK=infinity` und `CAP_SYS_NICE`/
 `CAP_IPC_LOCK` für den Echtzeit-Thread, `SLINT_BACKEND=linuxkms-femtovg`
 (ohne OpenGL: `sudo systemctl edit bend-control` →
@@ -360,6 +375,19 @@ Login-Konsole, hebt nach dem Start die GPIO-IRQ-Threads an
 seine Leitungen angefordert hat) und schaltet nach **jedem** Ende – auch nach
 `kill -9` oder Watchdog – die Relais noch einmal als root ab
 (`ExecStopPost=bend-control --relays-off`).
+
+SIGTERM/SIGINT werden bei allen Backends abgefangen: Variante A stoppt in
+der Steuerschleife (Relais aus), Variante B und der Simulator senden STOPP,
+beenden die Verbindung geordnet und speichern noch nicht gesicherte
+Einstellungen (Sollwinkel, Anschlagwahl).
+
+Lässt sich `Settings.INI` nicht lesen (Syntaxfehler, fehlender Pflichtwert,
+keine Leserechte) oder startet die Maschine nicht (z. B. GPIO-Leitungen
+belegt), zeigt die Oberfläche statt eines schwarzen Bildschirms eine
+Störungsseite mit der Meldung (auch in `journalctl -u bend-control` und
+`systemctl status bend-control`). Es läuft dann keine Steuerung, die Relais
+werden nicht angefordert; nach der Fehlerbehebung `sudo systemctl restart
+bend-control`.
 
 Ohne Paket (z. B. Entwicklungsstand) lassen sich die Dateien aus `deploy/`
 auch direkt verwenden: `sudo sh deploy/setup.sh …` installiert dann
@@ -422,6 +450,9 @@ Reichweite. Den Dienst während der Messungen stoppen:
 „AUF“ an):
 
 - [ ] STOPP-Taste in der Oberfläche → Relais sofort aus, „Biegung gestoppt“.
+      Die STOPP-Taste ist nie ausgegraut und auch auf der Einstellungsseite
+      und in den Nullstellungs-Dialogen sichtbar (unten rechts); dort
+      ebenfalls prüfen (Fern-START während der Dialog offen ist).
 - [ ] Fern-STOPP → Relais sofort aus (Variante B: mit Oszilloskop
       Flanke → Relais messen).
 - [ ] Fern-STOPP gedrückt halten, dann START in der Oberfläche und
@@ -470,7 +501,7 @@ mit Standardwerten angelegt.
 | `stall_timeout_s` | neu | 1.0 | Zeit, in der die Wange `stall_min_angle` erreichen muss (s) |
 | `stall_min_angle` | neu | 5.0 | Mindestweg gegen „Biegewange bewegt sich nicht“ (°) |
 | `max_move_time_s` | neu | 30.0 | Höchstdauer einer Bewegung (s) |
-| `reverse_deadtime_ms` | neu | 50 | Mindestzeit beider Relais aus vor jedem Richtungswechsel AUF ↔ AB (ms), auch bei einem Neustart direkt nach Stopp/Fehler/Fertig in der Abwärtsbewegung |
+| `reverse_deadtime_ms` | neu | 50 | Mindestzeit beider Relais aus vor jedem Richtungswechsel AUF ↔ AB (ms), auch bei einem Neustart direkt nach Stopp/Fehler/Fertig in der Abwärtsbewegung. **Untergrenze 50 ms**: kleinere Werte ergeben eine Warnung und den Standardwert; Steuerschleife und STM32 lehnen Parameter unter 50 ms ab |
 | `angle_invert`, `length_invert` | neu | no | Zählrichtung umkehren (`yes`/`no`) |
 | `backend` | neu | gpio | `gpio` (Variante A), `mcu` (Variante B), `sim` |
 | `serial_port` | neu | /dev/ttyAMA0 | Schnittstelle zum STM32 (`/dev/bend-mcu` bei USB) |
@@ -497,7 +528,8 @@ Bewusste, sicherheitsbezogene Verhaltensänderungen:
 
 Unverändert: Bedienoberfläche (Bilder und Anordnung der Python-Version),
 Ziffernblock und `CCCCC` für die Einstellungsseite, Init-Dialoge (erst
-Winkel, dann Anschlag nullen), Pinbelegung von Variante A, die Divisoren
+Winkel, dann Anschlag nullen; neu: sie öffnen sich erneut, wenn die Nullung
+verloren geht oder abgelehnt wurde), Pinbelegung von Variante A, die Divisoren
 in `Settings.INI` (x1-Werte – die Kalibrierung bleibt gültig, intern wird
 x4 gezählt).
 

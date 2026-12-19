@@ -354,6 +354,23 @@ fn zeroing_and_params_refused_while_moving() {
 }
 
 #[test]
+fn set_params_with_too_short_reverse_deadtime_is_rejected() {
+    let mut r = Rig::virt();
+    let mut p = params();
+    p.seq.dwell_us = 0;
+    p.seq.reverse_deadtime_us = 0;
+    p.angle_invert = true;
+    r.send(Cmd::SetParams(p));
+    r.step();
+    assert!(r.has_event(&CtlEvent::CommandRejected(Cmd::SetParams(p))));
+    // Nothing of the refused parameter set was applied.
+    r.send(Cmd::ZeroAngle);
+    r.step();
+    r.sim.move_beam_to(Some(5.0));
+    assert!(r.run_until(2_000_000, |s| s.angle == 5 * CPD));
+}
+
+#[test]
 fn set_params_applies_encoder_inversion() {
     let mut r = Rig::virt();
     let mut p = params();
@@ -387,11 +404,20 @@ fn shutdown_event_exits_with_relays_off() {
     drop(r.lp);
     assert!(!reader.is_running());
     assert!(!reader.read().link_ok);
-    let mut ev = Vec::new();
+    // Events collected by `step` first, then the ones of the drop.
+    let mut ev = r.events.clone();
     while let Some(e) = r.h.try_event() {
         ev.push(e);
     }
-    assert!(ev.contains(&CtlEvent::Exited));
+    // The requested shutdown is reported before the exit, so the HMI can
+    // tell it from a loop that died.
+    let req = ev.iter().position(|e| *e == CtlEvent::ShutdownRequested);
+    let exited = ev.iter().position(|e| *e == CtlEvent::Exited);
+    assert!(req.is_some() && exited.is_some() && req < exited, "{ev:?}");
+    assert_eq!(
+        CtlEvent::ShutdownRequested.into_machine_event(),
+        bend_api::MachineEvent::ShutdownRequested
+    );
 }
 
 #[test]

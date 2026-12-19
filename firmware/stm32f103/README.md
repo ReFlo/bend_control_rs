@@ -16,6 +16,7 @@ Verbindung (`bend-proto`).
 | Thema | Verhalten |
 |---|---|
 | Nach Reset | Relais aus, keine Parameter, Winkel **nicht genullt**. Start wird abgelehnt, bis der Pi `SetParams` geschickt **und** den Winkel genullt hat. |
+| Parameter (`SetParams`) | Abgelehnt (`CommandRejected`) während einer Biegung und wenn die Totzeit vor einem Richtungswechsel unter 50 ms liegt (`reverse_deadtime_us` < `MIN_REVERSE_DEADTIME_US`); die bisherigen Parameter bleiben dann gültig. |
 | Steuertakt | TIM2-Interrupt mit 10 kHz (Priorität 1): Zähler lesen, 16 → 64 bit erweitern, Ablaufsteuerung, Relais schreiben. |
 | Fern-STOPP (PB14) | Erste fallende Flanke → EXTI-Interrupt (höchste Priorität) schaltet die Relais **sofort** per Registerzugriff ab. Solange der Eingang aktiv ist, wird jede laufende Biegung gestoppt; ein Start in dieser Zeit wird mit „STOPP ist gedrückt“ abgelehnt, ohne dass ein Relais anzieht. |
 | Fern-START (PB15) | Eingang muss einmal losgelassen gewesen sein und dann ≥ 300 µs ununterbrochen aktiv sein (Abtastung mit 10 kHz). Ein Tastendruck = ein Start, mit dem zuletzt vom Pi gesetzten Sollwinkel (`SetTarget`). |

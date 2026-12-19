@@ -282,14 +282,41 @@ elif confirm "7. In $ini backend = $want_backend$( [ -n "$want_port" ] && echo "
             if (!seen_default) print "[DEFAULT]" eol
             if (in_default || !seen_default) emit_missing()
         }' "$ini" >"$tmp_new"
-    replace_file "$ini" "$tmp_new"
+    # A running bend-control keeps the whole file in memory and rewrites it
+    # on its next settings save, which would undo this change: stop it
+    # first (and start it again afterwards) or leave the file alone.
+    restart_service=0
+    if [ "$use_systemctl" -eq 1 ] && ! cmp -s "$ini" "$tmp_new" \
+        && systemctl is-active --quiet bend-control.service 2>/dev/null; then
+        if confirm "   Dienst bend-control läuft und würde die Änderung beim nächsten Speichern überschreiben. Jetzt stoppen (danach wieder starten)?"; then
+            systemctl stop bend-control.service
+            restart_service=1
+        else
+            rm -f "$tmp_new"
+            tmp_new=
+            echo "  übersprungen: Dienst bend-control läuft - bitte zuerst stoppen (sudo systemctl stop bend-control) und setup.sh erneut ausführen"
+        fi
+    fi
+    if [ -n "$tmp_new" ]; then
+        replace_file "$ini" "$tmp_new"
+    fi
+    if [ "$restart_service" -eq 1 ]; then
+        systemctl start bend-control.service
+        echo "  Dienst bend-control wieder gestartet"
+    fi
 fi
 
 # 8. Dienst -------------------------------------------------------------------
 if [ "$use_systemctl" -eq 1 ] && [ "$enable" -eq 1 ]; then
     if confirm "8. Dienst bend-control jetzt aktivieren und starten?"; then
         systemctl daemon-reload
-        systemctl enable --now bend-control.service
+        if systemctl is-active --quiet bend-control.service 2>/dev/null; then
+            # Already running: restart, so it reads the current settings.
+            systemctl enable bend-control.service
+            systemctl restart bend-control.service
+        else
+            systemctl enable --now bend-control.service
+        fi
         changes=$((changes + 1))
     fi
 else

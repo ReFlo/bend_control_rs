@@ -10,7 +10,8 @@
 //! * [`backend`] – starting the `gpio` / `mcu` / `sim` backend, panic hook,
 //!   `--relays-off`.
 //! * [`cli`] – command line; [`watchdog`] – systemd notification;
-//!   [`sim_panel`] – simulator side panel; [`app`] – start-up order.
+//!   [`signals`] – SIGTERM/SIGINT; [`sim_panel`] – simulator side panel;
+//!   [`app`] – start-up order and fault page.
 //!
 //! The only `unsafe` code is inside the Slint-generated module (macros of
 //! Slint itself); everything written here is safe Rust.
@@ -22,6 +23,7 @@ pub mod app;
 pub mod backend;
 pub mod cli;
 pub mod controller;
+pub mod signals;
 pub mod sim_panel;
 pub mod testing;
 pub mod ui;

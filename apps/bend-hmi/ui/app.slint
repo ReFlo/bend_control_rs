@@ -120,6 +120,8 @@ export component AppWindow inherits Window {
     in property <bool> edit-angle: true;
     in property <bool> enter-enabled: false;
     in property <bool> start-enabled: false;
+    // Bend active or a relay on (informational: the Stop button itself is
+    // always enabled).
     in property <bool> stop-enabled: false;
     in property <int> selected-stop: 1;
     // 0 = none, 1 = info, 2 = warning, 3 = error
@@ -128,8 +130,10 @@ export component AppWindow inherits Window {
     in property <bool> banner-ack: false;
     in property <string> status-text;
     in property <bool> status-ok: false;
-    // 0 = main page, 1 = settings page
+    // 0 = main page, 1 = settings page, 2 = start-up fault (no machine)
     in property <int> page: 0;
+    // Text of the start-up fault page.
+    in property <string> fault-text;
     in property <bool> init-visible: false;
     in property <string> init-text;
     in property <string> diag-text;
@@ -301,18 +305,8 @@ export component AppWindow inherits Window {
             }
         }
 
-        ImageButton {
-            x: 484px;
-            y: 645px;
-            width: 265px;
-            height: 100px;
-            label: "Stop";
-            icon: @image-url("assets/button_1.png");
-            enabled: root.stop-enabled;
-            clicked => {
-                root.stop();
-            }
-        }
+        // The Stop button is declared after the dialogs (see below), so it
+        // is drawn on top of every page.
 
         // ---- keypad -------------------------------------------------
         ImageButton {
@@ -472,53 +466,6 @@ export component AppWindow inherits Window {
             }
         }
 
-        // ---- banner (last result, start rejection, latched fault) ---
-        Rectangle {
-            x: 109px;
-            y: 8px;
-            width: 1062px;
-            height: 58px;
-            visible: root.banner-kind != 0;
-            border-radius: 6px;
-            background: root.banner-kind == 3 ? #ff8a80 : (root.banner-kind == 2 ? #ffe082 : #c8e6c9);
-
-            Text {
-                x: 16px;
-                y: 0px;
-                width: root.banner-ack ? parent.width - 260px : parent.width - 32px;
-                height: parent.height;
-                text: root.banner-text;
-                font-size: 26px;
-                color: #000000;
-                vertical-alignment: center;
-                overflow: elide;
-                accessible-role: AccessibleRole.text;
-                accessible-label: "Meldung";
-                accessible-value: root.banner-text;
-            }
-
-            TouchArea {
-                enabled: !root.banner-ack;
-                clicked => {
-                    root.dismiss-banner();
-                }
-            }
-
-            TextButton {
-                x: parent.width - 236px;
-                y: 6px;
-                width: 228px;
-                height: 46px;
-                visible: root.banner-ack;
-                text: "Quittieren";
-                text-size: 26px;
-                base: #ffffff;
-                clicked => {
-                    root.acknowledge();
-                }
-            }
-        }
-
         // ---- status line (link, zeroing) ---------------------------
         Text {
             x: 114px;
@@ -675,6 +622,134 @@ export component AppWindow inherits Window {
             clicked => {
                 root.init-confirm();
             }
+        }
+    }
+
+    // ================= start-up fault (page 2) =======================
+    // Settings.INI could not be loaded or the machine backend could not be
+    // started: no control runs and the relays were never requested. The
+    // message stays on screen instead of a black display.
+    Rectangle {
+        x: 0px;
+        y: 0px;
+        width: 1280px;
+        height: 800px;
+        background: #ffffff;
+        visible: root.page == 2;
+
+        Text {
+            x: 40px;
+            y: 60px;
+            width: 1200px;
+            height: 100px;
+            text: "Störung – Steuerung nicht betriebsbereit";
+            font-size: 52px;
+            font-weight: 700;
+            color: #c62828;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            wrap: word-wrap;
+        }
+
+        Text {
+            x: 80px;
+            y: 190px;
+            width: 1120px;
+            height: 400px;
+            text: root.fault-text;
+            font-size: 30px;
+            color: #000000;
+            wrap: word-wrap;
+            vertical-alignment: top;
+            accessible-role: AccessibleRole.text;
+            accessible-label: "Störung";
+            accessible-value: root.fault-text;
+        }
+
+        Text {
+            x: 80px;
+            y: 620px;
+            width: 1120px;
+            height: 140px;
+            text: "Fehler beheben (Einstellungsdatei, Verdrahtung, Verbindung) und die Steuerung neu starten: sudo systemctl restart bend-control";
+            font-size: 24px;
+            color: #444444;
+            wrap: word-wrap;
+            vertical-alignment: top;
+        }
+    }
+
+    // ================= always on top: banner and Stop ================
+    // Declared after the pages and the zeroing dialog, so both are drawn
+    // above them and stay reachable while the settings page or a dialog is
+    // open (a remote START can begin a bend at any time).
+    // ---- banner (last result, start rejection, latched fault) -------
+    // Shown on every page and over the zeroing dialog, so a fault or a
+    // rejected command is never hidden.
+    Rectangle {
+        x: 109px;
+        y: 8px;
+        width: 1062px;
+        height: 58px;
+        visible: root.banner-kind != 0;
+        border-radius: 6px;
+        background: root.banner-kind == 3 ? #ff8a80 : (root.banner-kind == 2 ? #ffe082 : #c8e6c9);
+
+        Text {
+            x: 16px;
+            y: 0px;
+            width: root.banner-ack ? parent.width - 260px : parent.width - 32px;
+            height: parent.height;
+            text: root.banner-text;
+            font-size: 26px;
+            color: #000000;
+            vertical-alignment: center;
+            overflow: elide;
+            accessible-role: AccessibleRole.text;
+            accessible-label: "Meldung";
+            accessible-value: root.banner-text;
+        }
+
+        TouchArea {
+            enabled: !root.banner-ack;
+            clicked => {
+                root.dismiss-banner();
+            }
+        }
+
+        TextButton {
+            x: parent.width - 236px;
+            y: 6px;
+            width: 228px;
+            height: 46px;
+            visible: root.banner-ack;
+            text: "Quittieren";
+            text-size: 26px;
+            base: #ffffff;
+            clicked => {
+                root.acknowledge();
+            }
+        }
+    }
+
+    // Stop: never disabled and visible on every page and dialog. A tap is
+    // always forwarded (UiModel::stop sends Cmd::Stop whatever the GUI
+    // state), also right after Start, before the next snapshot shows the
+    // bend. (`stop-enabled` only tells whether a bend is active or a relay
+    // is on; it does not gate this button.)
+    // Main page: the position of the Python version; settings page and
+    // zeroing dialog: bottom right, where those pages have no controls.
+    ImageButton {
+        x: root.page == 0 && !root.init-visible ? 484px : 835px;
+        y: 645px;
+        // Not on the start-up fault page: no machine runs there.
+        visible: root.page != 2;
+        width: 265px;
+        height: 100px;
+        label: "Stop";
+        icon: @image-url("assets/button_1.png");
+        clicked => {
+            root.stop();
         }
     }
 

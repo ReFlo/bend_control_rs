@@ -35,6 +35,20 @@ pub use generated::AppWindow;
 /// Period of the GUI refresh timer (≈30 Hz, like `UI_POLL_MS` in Python).
 pub const TICK: Duration = Duration::from_millis(33);
 
+/// `page` value of the start-up fault page in `app.slint`.
+pub const FAULT_PAGE: i32 = 2;
+
+/// Shows the start-up fault page with `text` (German) on a window that has
+/// no machine bound: settings could not be loaded or the backend did not
+/// start.
+pub fn show_fault(window: &AppWindow, text: &str) {
+    window.set_sim_visible(false);
+    window.set_init_visible(false);
+    window.set_banner_kind(0);
+    window.set_fault_text(SharedString::from(text));
+    window.set_page(FAULT_PAGE);
+}
+
 struct State {
     ctrl: RefCell<Controller>,
     last: RefCell<Option<View>>,

@@ -82,6 +82,40 @@ impl Watchdog {
         }
         n
     }
+
+    /// Called from the GUI timer of the start-up fault screen (no machine
+    /// runs): `READY=1` once, then `WATCHDOG=1` as long as the GUI thread
+    /// is alive. Otherwise systemd would kill and restart the service in a
+    /// loop that ends with a black screen.
+    pub fn poll_alive(&mut self, now: Instant) -> Notify {
+        let mut n = Notify {
+            ready: !self.ready_sent,
+            watchdog: false,
+        };
+        self.ready_sent = true;
+        if let Some(interval) = self.interval {
+            let period = interval / FEED_DIVISOR;
+            if self
+                .last_feed
+                .is_none_or(|t| now.saturating_duration_since(t) >= period)
+            {
+                self.last_feed = Some(now);
+                n.watchdog = true;
+            }
+        }
+        n
+    }
+}
+
+/// Sends `STATUS=<text>` to systemd (shown by `systemctl status`; no-op
+/// outside systemd and on other systems).
+pub fn send_status(text: &str) {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = sd_notify::notify(&[sd_notify::NotifyState::Status(text)]);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = text;
 }
 
 /// Sends `n` to systemd (no-op outside systemd and on other systems).
@@ -175,5 +209,28 @@ mod tests {
             ready: true,
             watchdog: true,
         });
+        send_status("Störung");
+    }
+
+    #[test]
+    fn fault_screen_feeds_while_the_gui_runs() {
+        let mut w = Watchdog::new(Some(Duration::from_millis(400)));
+        let t0 = Instant::now();
+        let ms = |m: u64| t0 + Duration::from_millis(m);
+        assert_eq!(
+            w.poll_alive(ms(0)),
+            Notify {
+                ready: true,
+                watchdog: true
+            }
+        );
+        assert_eq!(w.poll_alive(ms(33)), Notify::default());
+        assert!(w.poll_alive(ms(100)).watchdog);
+        assert!(!w.poll_alive(ms(150)).watchdog);
+        assert!(w.poll_alive(ms(250)).watchdog);
+        // without a watchdog only READY=1
+        let mut w = Watchdog::new(None);
+        assert!(w.poll_alive(ms(0)).ready);
+        assert_eq!(w.poll_alive(ms(500)), Notify::default());
     }
 }

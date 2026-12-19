@@ -233,6 +233,15 @@ fn start_without_zeroing_is_rejected() {
     h.wait_for("rejection", |c, _| {
         c.view().banner_text == "Start abgelehnt: Winkel nicht genullt"
     });
+    // the zeroing dialog opens by itself
+    assert_eq!(
+        h.ctrl.view().init_text,
+        Some(bend_hmi::ui_model::INIT_ANGLE_TEXT)
+    );
+    h.ctrl.input(UiInput::InitConfirm);
+    h.wait_for("zeroed", |c, _| {
+        c.model().snapshot().angle_zeroed && c.view().init_text.is_none()
+    });
 }
 
 #[test]
@@ -256,11 +265,23 @@ fn lost_angle_edges_need_new_zeroing() {
     h.wait_for("encoder fault or rejection", |c, sim| {
         sim.relays() == Relays::Off && !c.model().snapshot().angle_zeroed
     });
-    // zero again from the settings page
-    h.keys("CCCCC");
-    h.ctrl.input(UiInput::ZeroAngle);
+    // the zeroing dialog for the beam opens again by itself
+    assert_eq!(
+        h.ctrl.view().init_text,
+        Some(bend_hmi::ui_model::INIT_ANGLE_TEXT)
+    );
     h.ctrl.input(UiInput::InitConfirm);
     h.wait_for("zeroed again", |c, _| c.model().snapshot().angle_zeroed);
+    assert_eq!(h.ctrl.view().init_text, None);
+    assert!(h.ctrl.view().status_ok);
+
+    // zeroing from the settings page still works
+    h.keys("CCCCC");
+    h.ctrl.input(UiInput::ZeroAngle);
+    assert!(h.ctrl.view().init_text.is_some());
+    h.ctrl.input(UiInput::InitConfirm);
     h.ctrl.input(UiInput::SettingsDone);
+    assert_eq!(h.ctrl.view().init_text, None);
+    h.wait_for("still zeroed", |c, _| c.model().snapshot().angle_zeroed);
     assert!(h.ctrl.view().status_ok);
 }

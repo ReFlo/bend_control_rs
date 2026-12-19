@@ -512,6 +512,24 @@ fn commands_rejected_while_running() {
 }
 
 #[test]
+fn set_params_with_too_short_reverse_deadtime_is_rejected() {
+    let mut r = Rig::new();
+    let mut p = link_params();
+    p.seq.dwell_us = 0;
+    p.seq.reverse_deadtime_us = 0;
+    r.msg(HostMsg::SetParams(p));
+    assert_eq!(r.events(), [McuMsg::CommandRejected]);
+    assert!(!r.c.params_set(), "unsafe parameters must not count as set");
+    p.seq.reverse_deadtime_us = bend_core::MIN_REVERSE_DEADTIME_US - 1;
+    r.msg(HostMsg::SetParams(p));
+    assert_eq!(r.events(), [McuMsg::CommandRejected]);
+    assert!(r.c.sequencer().params().reverse_deadtime_us >= bend_core::MIN_REVERSE_DEADTIME_US);
+    // A valid set afterwards is accepted.
+    r.ready();
+    assert!(r.c.params_set());
+}
+
+#[test]
 fn watchdog_abort_latches() {
     let mut r = Rig::new();
     r.c.abort(BendResult::Watchdog);

@@ -5,6 +5,7 @@ mod io;
 
 pub use io::{
     IoOptions, LinuxIo, LinuxRelayKill, LinuxWaker, block_shutdown_signals, monotonic_us,
+    wait_shutdown_signal,
 };
 
 use bend_api::MachineParams;

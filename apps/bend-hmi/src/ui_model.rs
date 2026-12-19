@@ -23,11 +23,15 @@
 //! * Negative angles are shown as `0.0°`.
 //! * At start-up the zeroing dialogs ask for the beam and then the stop
 //!   zero position.
+//! * New compared to Python (a start needs a zeroed angle): the zeroing
+//!   dialog opens again by itself when a zeroing command is rejected (e.g.
+//!   `mcu` link not up yet), when a start is rejected as not zeroed, and
+//!   when the machine loses the zero (lost encoder edges, MCU restart).
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 
-use bend_api::{Backend, BendResult, Cmd, MachineEvent, PhaseKind, Relays, Snapshot};
+use bend_api::{Backend, BendResult, Cmd, MachineEvent, PhaseKind, Relays, Snapshot, StartError};
 use bend_config::Update;
 use bend_core::keypad::{EditTarget, Key, KeypadAction, KeypadModel, compute_stop_offset};
 use bend_core::settings::stop_offset_for;
@@ -143,7 +147,9 @@ pub struct View {
     pub enter_enabled: bool,
     /// Start button enabled.
     pub start_enabled: bool,
-    /// Stop button enabled.
+    /// A bend is active or a relay is on. Informational only: the Stop
+    /// button is always enabled and visible (a tap right after Start must
+    /// never be swallowed because the snapshot still shows idle).
     pub stop_enabled: bool,
     /// Selected stop button 1..=4 (shown red).
     pub selected_stop: u8,
@@ -189,6 +195,8 @@ pub struct UiModel {
     messages: VecDeque<String>,
     persist_error: Option<String>,
     quit: bool,
+    /// The backend reported [`MachineEvent::ShutdownRequested`].
+    shutdown_requested: bool,
 }
 
 impl UiModel {
@@ -224,6 +232,7 @@ impl UiModel {
             messages: VecDeque::new(),
             persist_error: None,
             quit: false,
+            shutdown_requested: false,
             params,
             backend,
             settings,
@@ -282,6 +291,14 @@ impl UiModel {
     /// The application should end (the local control loop is gone).
     pub fn should_quit(&self) -> bool {
         self.quit
+    }
+
+    /// The backend announced a requested shutdown (SIGTERM/SIGINT). If the
+    /// local control loop ends without this, it died (e.g. GPIO I/O error)
+    /// and the application exits with a failure code, so systemd restarts
+    /// it.
+    pub fn shutdown_requested(&self) -> bool {
+        self.shutdown_requested
     }
 
     /// Messages for the diagnosis panel, oldest first.
@@ -379,7 +396,8 @@ impl UiModel {
         vec![Effect::Cmd(Cmd::Start)]
     }
 
-    /// Stop button. Always sent, whatever the GUI state.
+    /// Stop button. Always sent, whatever the GUI state (page, dialog,
+    /// snapshot); the button is never disabled in `app.slint`.
     pub fn stop(&mut self) -> Vec<Effect> {
         vec![Effect::Cmd(Cmd::Stop)]
     }
@@ -440,7 +458,13 @@ impl UiModel {
     // ---- machine and environment ------------------------------------
 
     /// New snapshot from the machine.
+    ///
+    /// If the angle or the stop loses its zero (lost encoder edges, MCU
+    /// restart), the matching zeroing dialog opens again.
     pub fn apply_snapshot(&mut self, snapshot: &Snapshot) {
+        let angle_lost = self.snapshot.angle_zeroed && !snapshot.angle_zeroed;
+        let length_lost = self.snapshot.length_zeroed && !snapshot.length_zeroed;
+        self.reopen_zeroing(angle_lost, length_lost);
         self.snapshot = *snapshot;
         self.angle_deg = self.params.angle_deg(snapshot.angle);
         let length = self.params.length_mm(snapshot.length);
@@ -462,12 +486,26 @@ impl UiModel {
             }
             MachineEvent::StartRejected(e) => {
                 self.set_banner(BannerKind::Warning, format!("Start abgelehnt: {e}"));
+                if e == StartError::NotZeroed {
+                    self.reopen_zeroing(true, false);
+                }
             }
             MachineEvent::CommandRejected(cmd) => {
                 self.set_banner(
                     BannerKind::Warning,
                     format!("Befehl abgelehnt: {}", cmd_name(&cmd)),
                 );
+                // The dialog was closed when the operator confirmed it; the
+                // zero was not taken, so ask again.
+                match cmd {
+                    Cmd::ZeroAngle => self.reopen_zeroing(true, false),
+                    Cmd::ZeroLength => self.reopen_zeroing(false, true),
+                    _ => {}
+                }
+            }
+            MachineEvent::ShutdownRequested => {
+                self.shutdown_requested = true;
+                self.push_message("Steuerung wird beendet".to_owned());
             }
             MachineEvent::LinkUp => {
                 self.push_message("Steuerung verbunden".to_owned());
@@ -484,8 +522,11 @@ impl UiModel {
                     link: true,
                 });
                 if self.backend != Backend::Mcu {
-                    // The local control loop has ended (SIGTERM on the Pi,
-                    // I/O error): end the application, systemd restarts it.
+                    // The local control loop has ended: end the
+                    // application. After a requested shutdown (SIGTERM,
+                    // see `ShutdownRequested`) with exit code 0; otherwise
+                    // (I/O error) with a failure code, so systemd
+                    // (Restart=on-failure) starts it again.
                     self.quit = true;
                 }
             }
@@ -513,6 +554,22 @@ impl UiModel {
     /// Last save error of the persister (`None` = saved fine).
     pub fn set_persist_error(&mut self, error: Option<String>) {
         self.persist_error = error;
+    }
+
+    /// Opens the zeroing dialog for the angle and/or the stop again,
+    /// merged with a dialog that is already open (the angle always comes
+    /// first).
+    fn reopen_zeroing(&mut self, angle: bool, length: bool) {
+        self.init = match (self.init, angle, length) {
+            (current, false, false) => current,
+            (None, true, then_length) => Some(InitStep::Angle { then_length }),
+            (None, false, true) => Some(InitStep::Length),
+            (Some(InitStep::Angle { then_length }), _, l) => Some(InitStep::Angle {
+                then_length: then_length || l,
+            }),
+            (Some(InitStep::Length), true, _) => Some(InitStep::Angle { then_length: true }),
+            (Some(InitStep::Length), false, true) => Some(InitStep::Length),
+        };
     }
 
     fn set_banner(&mut self, kind: BannerKind, text: String) {
@@ -737,7 +794,6 @@ fn phase_name(phase: PhaseKind) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bend_api::StartError;
 
     /// Settings of `tests/test_gui.py`.
     fn settings() -> Settings {
@@ -1024,9 +1080,121 @@ mod tests {
         assert!(v.stop_enabled);
         assert!(m.start().is_empty());
         assert_eq!(m.stop(), vec![Effect::Cmd(Cmd::Stop)]);
-        // Stop is always sent, even when the button would be disabled
+        // Stop is always actionable: idle snapshot (e.g. right after Start,
+        // before the next snapshot), settings page, zeroing dialog.
         m.apply_snapshot(&idle);
+        assert!(!m.view().stop_enabled, "informational flag only");
         assert_eq!(m.stop(), vec![Effect::Cmd(Cmd::Stop)]);
+        keys(&mut m, &["C"; 5]);
+        assert_eq!(m.page(), Page::Settings);
+        assert_eq!(m.stop(), vec![Effect::Cmd(Cmd::Stop)]);
+        m.open_zero_angle();
+        assert!(m.init_step().is_some());
+        assert_eq!(m.stop(), vec![Effect::Cmd(Cmd::Stop)]);
+    }
+
+    fn zeroed_idle() -> Snapshot {
+        Snapshot {
+            link_ok: true,
+            angle_zeroed: true,
+            length_zeroed: true,
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn rejected_zeroing_reopens_the_dialog() {
+        // Start-up dialogs confirmed while the mcu link is not up: both
+        // zero commands come back rejected.
+        let (mut m, _) = UiModel::create(settings(), Backend::Mcu, true);
+        assert_eq!(m.init_confirm(), vec![Effect::Cmd(Cmd::ZeroAngle)]);
+        assert_eq!(m.init_confirm(), vec![Effect::Cmd(Cmd::ZeroLength)]);
+        assert_eq!(m.init_step(), None);
+        m.apply_event(MachineEvent::CommandRejected(Cmd::ZeroAngle));
+        assert_eq!(m.init_step(), Some(InitStep::Angle { then_length: false }));
+        m.apply_event(MachineEvent::CommandRejected(Cmd::ZeroLength));
+        assert_eq!(m.init_step(), Some(InitStep::Angle { then_length: true }));
+        assert_eq!(m.view().banner_text, "Befehl abgelehnt: Anschlag nullen");
+        assert!(!m.view().start_enabled);
+        // Second try works: dialog walks through both steps again.
+        assert_eq!(m.init_confirm(), vec![Effect::Cmd(Cmd::ZeroAngle)]);
+        assert_eq!(m.init_step(), Some(InitStep::Length));
+        assert_eq!(m.init_confirm(), vec![Effect::Cmd(Cmd::ZeroLength)]);
+        assert_eq!(m.init_step(), None);
+
+        // Rejected ZeroAngle while the length step is already shown.
+        let (mut m, _) = UiModel::create(settings(), Backend::Mcu, true);
+        m.init_confirm();
+        assert_eq!(m.init_step(), Some(InitStep::Length));
+        m.apply_event(MachineEvent::CommandRejected(Cmd::ZeroAngle));
+        assert_eq!(m.init_step(), Some(InitStep::Angle { then_length: true }));
+
+        // Rejected ZeroLength alone reopens only the stop dialog; other
+        // rejections do not open anything.
+        let mut m = model();
+        m.apply_event(MachineEvent::CommandRejected(Cmd::Acknowledge));
+        assert_eq!(m.init_step(), None);
+        m.apply_event(MachineEvent::CommandRejected(Cmd::ZeroLength));
+        assert_eq!(m.init_step(), Some(InitStep::Length));
+    }
+
+    #[test]
+    fn start_rejected_as_not_zeroed_opens_the_dialog() {
+        let mut m = model();
+        m.apply_event(MachineEvent::StartRejected(StartError::TargetOutOfRange));
+        assert_eq!(m.init_step(), None);
+        m.apply_event(MachineEvent::StartRejected(StartError::NotZeroed));
+        assert_eq!(m.init_step(), Some(InitStep::Angle { then_length: false }));
+        assert_eq!(m.view().init_text, Some(INIT_ANGLE_TEXT));
+        assert_eq!(m.init_confirm(), vec![Effect::Cmd(Cmd::ZeroAngle)]);
+        assert_eq!(m.init_step(), None);
+    }
+
+    #[test]
+    fn lost_zero_reopens_the_dialog() {
+        let mut m = model();
+        m.apply_snapshot(&zeroed_idle());
+        assert_eq!(m.init_step(), None);
+        // EncoderFault / MCU restart: the angle is no longer zeroed.
+        m.apply_snapshot(&Snapshot {
+            angle_zeroed: false,
+            ..zeroed_idle()
+        });
+        assert_eq!(m.init_step(), Some(InitStep::Angle { then_length: false }));
+        // Further snapshots without zero do not stack anything.
+        m.apply_snapshot(&Snapshot {
+            angle_zeroed: false,
+            ..zeroed_idle()
+        });
+        assert_eq!(m.init_step(), Some(InitStep::Angle { then_length: false }));
+        assert_eq!(m.init_confirm(), vec![Effect::Cmd(Cmd::ZeroAngle)]);
+        m.apply_snapshot(&zeroed_idle());
+        assert_eq!(m.init_step(), None);
+
+        // Both axes lost at once (MCU restart): angle, then stop.
+        m.apply_snapshot(&Snapshot {
+            angle_zeroed: false,
+            length_zeroed: false,
+            ..zeroed_idle()
+        });
+        assert_eq!(m.init_step(), Some(InitStep::Angle { then_length: true }));
+
+        // Only the stop lost.
+        let mut m = model();
+        m.apply_snapshot(&zeroed_idle());
+        m.apply_snapshot(&Snapshot {
+            length_zeroed: false,
+            ..zeroed_idle()
+        });
+        assert_eq!(m.init_step(), Some(InitStep::Length));
+
+        // Never zeroed (first snapshot): nothing opens by itself.
+        let mut m = model();
+        m.apply_snapshot(&Snapshot {
+            link_ok: true,
+            ..Snapshot::default()
+        });
+        assert_eq!(m.init_step(), None);
     }
 
     #[test]
@@ -1091,6 +1259,16 @@ mod tests {
         assert!(!local.should_quit());
         local.apply_event(MachineEvent::LinkDown);
         assert!(local.should_quit());
+        assert!(!local.shutdown_requested(), "loop died: failure exit");
+
+        // SIGTERM: the loop announces the shutdown before it ends.
+        let mut local = UiModel::create(settings(), Backend::Gpio, false).0;
+        local.apply_event(MachineEvent::ShutdownRequested);
+        assert!(!local.should_quit());
+        local.apply_event(MachineEvent::LinkDown);
+        assert!(local.should_quit());
+        assert!(local.shutdown_requested());
+        assert!(local.messages().any(|m| m == "Steuerung wird beendet"));
     }
 
     #[test]

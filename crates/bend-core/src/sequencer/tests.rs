@@ -158,6 +158,42 @@ fn reverse_deadtime_when_dwell_is_zero() {
 }
 
 #[test]
+fn set_params_refuses_too_short_reverse_deadtime() {
+    let mut seq = BendSequencer::new(params());
+    let mut p = params();
+    p.dwell_us = 0;
+    p.reverse_deadtime_us = 0;
+    assert!(!seq.set_params(p));
+    p.reverse_deadtime_us = MIN_REVERSE_DEADTIME_US - 1;
+    assert!(!p.is_safe());
+    assert!(!seq.set_params(p));
+    assert_eq!(seq.params().reverse_deadtime_us, 50_000);
+    p.reverse_deadtime_us = MIN_REVERSE_DEADTIME_US;
+    assert!(seq.set_params(p));
+    assert_eq!(seq.params().dwell_us, 0);
+}
+
+#[test]
+fn new_raises_too_short_reverse_deadtime() {
+    let mut p = params();
+    p.dwell_us = 0;
+    p.reverse_deadtime_us = 0;
+    let seq = BendSequencer::new(p);
+    assert_eq!(seq.params().reverse_deadtime_us, MIN_REVERSE_DEADTIME_US);
+    // ... and the dead time is really kept between UP and DOWN.
+    let mut m = FakeMachine::new(p);
+    m.dt_us = 1_000;
+    assert_eq!(m.run(30.0), BendResult::Done);
+    let off = m.log.iter().find(|(_, r)| *r == Relays::Off).unwrap().0;
+    let down = m.log.iter().find(|(_, r)| *r == Relays::Down).unwrap().0;
+    assert!(
+        down - off >= MIN_REVERSE_DEADTIME_US,
+        "deadtime {}",
+        down - off
+    );
+}
+
+#[test]
 fn stop_during_up_movement() {
     let mut m = FakeMachine::new(params());
     m.start(90.0).unwrap();

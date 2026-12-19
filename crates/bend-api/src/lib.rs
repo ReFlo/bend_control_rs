@@ -135,6 +135,12 @@ pub enum MachineEvent {
     /// The backend is not available (`mcu`: link lost; the MCU stops the
     /// machine on its own).
     LinkDown,
+    /// The backend is ending because a shutdown was requested (`gpio` /
+    /// `sim`: SIGTERM/SIGINT or [`Machine::shutdown`]). A following
+    /// [`MachineEvent::LinkDown`] is then the expected end, not a fault.
+    /// Without this event, a `LinkDown` of a local control loop means it
+    /// died (e.g. I/O error).
+    ShutdownRequested,
     /// Diagnostic message for the log / diagnosis page.
     Diagnostic(String),
 }
