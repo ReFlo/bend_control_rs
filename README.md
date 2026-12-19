@@ -170,8 +170,11 @@ Fern-STOPP wirkt wie immer. Eine laufende Biegung wird durch das Öffnen der
 Einstellungsseite nicht unterbrochen (Nullen ist während einer Biegung ohnehin
 nicht möglich). Der Zustand steht in der Diagnose („Start-Sperre“). Der
 STM32 (Variante B) startet nach einem Reset gesperrt, bis der Pi beim
-Verbindungsaufbau seinen Zustand schickt; die Start-Fehlerseite (keine
-Steuerung gestartet) kann ohnehin nichts starten.
+Verbindungsaufbau seinen Zustand schickt. Er meldet seine Start-Sperre in
+jedem Statustelegramm; weicht sie vom Zustand der Oberfläche ab (gestörtes
+Telegramm), sendet der Pi sie erneut, und die Diagnose zeigt den Zustand
+des STM32. Die Start-Fehlerseite (keine Steuerung gestartet) kann ohnehin
+nichts starten.
 
 ### Variante B – Raspberry Pi + STM32F103 „Blue Pill“ (Produktionsziel)
 
@@ -544,7 +547,7 @@ Bewusste, sicherheitsbezogene Verhaltensänderungen:
 | Fehlerergebnisse | Fertig, Gestoppt, Stillstand, Zeitüberschreitung | zusätzlich **Encoderfehler, Maximalwinkel überschritten, Falsche Bewegungsrichtung, Verbindung zur Steuerung verloren, Watchdog ausgelöst**; die vier letzten sind gespeichert und müssen mit „Quittieren“ bestätigt werden |
 | STOPP | Glitch-Filter 100 µs, dann Callback | **ohne Entprellung**: erste Flanke → Relais aus (Variante B im Interrupt); solange STOPP gedrückt ist, wird jeder Start abgelehnt („STOPP ist gedrückt“) und eine laufende Biegung gestoppt |
 | Fern-START | Glitch-Filter 300 µs, dann Callback | 300 µs Nachprüfung ab der Flanke (gleiche Störfestigkeit), Start mit dem gespeicherten Sollwinkel; **gesperrt, solange Einstellungsseite oder Nullstellungs-Dialog offen ist** |
-| Anzeige Länge | Änderungen < 0,1 mm gegenüber dem zuletzt angezeigten Wert werden nicht neu gezeichnet (nach langsamer Anfahrt konnte z. B. 99,9 statt 100,0 stehen bleiben) | Länge und Winkel zeigen immer den aktuellen, auf 0,1 gerundeten Wert; neu gezeichnet wird nur, wenn sich der angezeigte Text ändert |
+| Anzeige Länge | Änderungen < 0,1 mm gegenüber dem zuletzt angezeigten Wert werden nicht neu gezeichnet (nach langsamer Anfahrt konnte z. B. 99,9 statt 100,0 stehen bleiben) | Länge und Winkel zeigen den aktuellen, auf 0,1 gerundeten Wert; neu gezeichnet wird nur, wenn sich der angezeigte Text ändert. Die Länge hat an der Rundungsgrenze eine Hysterese von einem Encoderschritt (0,0125 mm bei `length_divisor = 20`), damit ein genau auf der Grenze stehender Anschlag bei Vibration nicht flackert |
 | Relais | zwei unabhängige Ausgänge | Typ `Relays {Off, Up, Down}`: beide gleichzeitig unmöglich, ≥ 50 ms Totzeit vor jedem Richtungswechsel (auch AB → Neustart AUF) |
 | Absturz / Hänger | Relais bleiben im letzten Zustand | Supervisor (50 ms), systemd-Watchdog (1 s), Panic-Hook, `--relays-off` nach jedem Ende, Hardware-Watchdog |
 | Einstellungen | direktes Überschreiben | atomisches Speichern, entprellt |

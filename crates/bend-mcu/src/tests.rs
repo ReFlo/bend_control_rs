@@ -646,6 +646,8 @@ fn time_never_runs_backwards() {
 fn starts_inhibited_after_reset_until_the_host_clears_it() {
     let mut r = Rig::new();
     assert!(r.c.start_inhibited());
+    // Reported in every status, so the host can repair a lost frame.
+    assert!(r.c.status(r.now).start_inhibited);
     r.msg(HostMsg::SetParams(link_params()));
     r.msg(HostMsg::ZeroAngle);
     r.msg(HostMsg::Start { target: 1000 });
@@ -653,6 +655,7 @@ fn starts_inhibited_after_reset_until_the_host_clears_it() {
     assert_eq!(r.tick(), Relays::Off);
     r.msg(HostMsg::InhibitStart { on: false });
     assert!(!r.c.start_inhibited());
+    assert!(!r.c.status(r.now).start_inhibited);
     assert_eq!(r.msg(HostMsg::Start { target: 1000 }), Relays::Up);
     assert!(r.events().is_empty());
 }

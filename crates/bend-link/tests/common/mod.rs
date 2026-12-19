@@ -91,6 +91,8 @@ pub struct FakeView {
     pub dropped_stops: u32,
     /// `SetParams` refused by [`FakeMcu::reject_params`].
     pub rejected_params: u32,
+    /// `InhibitStart` frames swallowed by [`FakeMcu::drop_inhibits`].
+    pub dropped_inhibits: u32,
     /// Number of `Stop` frames handled.
     pub stops: u32,
     /// Number of `SetParams` frames handled (accepted or rejected).
@@ -104,6 +106,8 @@ struct FakeShared {
     pause_status: AtomicBool,
     /// Swallow this many of the next `Stop` frames (lost on the line).
     drop_stops: AtomicU32,
+    /// Swallow this many of the next `InhibitStart` frames.
+    drop_inhibits: AtomicU32,
     /// Refuse this many of the next `SetParams` (as while a bend runs).
     reject_params: AtomicU32,
     /// Reset all state with the pipe left open (MCU reset button).
@@ -127,6 +131,7 @@ impl FakeMcu {
             stop: AtomicBool::new(false),
             pause_status: AtomicBool::new(false),
             drop_stops: AtomicU32::new(0),
+            drop_inhibits: AtomicU32::new(0),
             reject_params: AtomicU32::new(0),
             restart: AtomicBool::new(false),
             log: Mutex::new(Vec::new()),
@@ -157,6 +162,12 @@ impl FakeMcu {
     /// The next `n` `Stop` frames are lost (not handled, not logged).
     pub fn drop_stops(&self, n: u32) {
         self.shared.drop_stops.store(n, Ordering::SeqCst);
+    }
+
+    /// The next `n` `InhibitStart` frames are lost (not handled, not
+    /// logged).
+    pub fn drop_inhibits(&self, n: u32) {
+        self.shared.drop_inhibits.store(n, Ordering::SeqCst);
     }
 
     /// The next `n` `SetParams` are refused with `CommandRejected`.
@@ -221,6 +232,7 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
     let mut link_lost_count = 0;
     let mut dropped_stops = 0;
     let mut rejected_params = 0;
+    let mut dropped_inhibits = 0;
     let mut stops = 0;
     let mut set_params = 0;
     let mut start_inhibited = true;
@@ -263,6 +275,10 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
             if m == HostMsg::Stop && take_one(&sh.drop_stops) {
                 // Lost on the line: as if never sent.
                 dropped_stops += 1;
+                continue;
+            }
+            if matches!(m, HostMsg::InhibitStart { .. }) && take_one(&sh.drop_inhibits) {
+                dropped_inhibits += 1;
                 continue;
             }
             last_rx = Instant::now();
@@ -366,6 +382,7 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
                 remote_start: false,
                 remote_stop: false,
                 rx_errors: u16::try_from(rx_errors).unwrap_or(u16::MAX),
+                start_inhibited,
             }));
             garbage = cfg
                 .garbage_every
@@ -399,6 +416,7 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
             rx_errors,
             dropped_stops,
             rejected_params,
+            dropped_inhibits,
             stops,
             set_params,
             start_inhibited,

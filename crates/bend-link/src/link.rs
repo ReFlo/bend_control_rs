@@ -29,11 +29,16 @@
 //! confirm it, as soon as the MCU is idle.
 //!
 //! The start inhibit ([`Cmd::InhibitStart`]) is host state like the
-//! target: kept while the link is down, shown in
-//! [`Snapshot::start_inhibited`], sent on every change and in the session
-//! start sequence after `Hello` (with `SetParams` / `SetTarget`), and again
-//! after an MCU restart (the MCU starts inhibited after a reset). It starts
-//! as *not inhibited*; the HMI sends its state with its first commands.
+//! target: kept while the link is down, sent on every change and in the
+//! session start sequence after `Hello` (with `SetParams` / `SetTarget`),
+//! and again after an MCU restart (the MCU starts inhibited after a
+//! reset). It starts as *not inhibited*; the HMI sends its state with its
+//! first commands. The MCU reports the inhibit it holds in every status
+//! ([`Status::start_inhibited`]); when a status received at least one
+//! heartbeat period after the last `InhibitStart` still shows another
+//! state (the frame was lost), it is sent again. [`Snapshot::start_inhibited`]
+//! shows the state the MCU reports; while no status of the current session
+//! has arrived, the host's own state.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -132,6 +137,8 @@ struct LinkState {
     status_rx: Option<Instant>,
     /// `params_set` of that status frame.
     mcu_params_set: bool,
+    /// `start_inhibited` of that status frame.
+    mcu_start_inhibited: bool,
 }
 
 #[derive(Default)]
@@ -238,6 +245,7 @@ impl McuLink {
                 last_rejectable_auto: false,
                 status_rx: None,
                 mcu_params_set: false,
+                mcu_start_inhibited: true,
             }),
             events: Mutex::new(EventQueue::default()),
             stop_gen: AtomicU64::new(0),
@@ -256,6 +264,7 @@ impl McuLink {
             params,
             target: None,
             start_inhibited: false,
+            inhibit_sent: None,
             sent_stop_gen: 0,
             stop_unconfirmed: None,
             params_pending: None,
@@ -364,6 +373,9 @@ struct LinkThread<C> {
     target: Option<i64>,
     /// Start inhibit requested by the HMI ([`Cmd::InhibitStart`]).
     start_inhibited: bool,
+    /// `InhibitStart` was last sent at this instant (repeated while a later
+    /// status shows the MCU holding another state).
+    inhibit_sent: Option<Instant>,
     sent_stop_gen: u64,
     /// A stop was sent (first send at this instant, reset on every new
     /// connection) and no status has confirmed it yet: repeated with
@@ -515,13 +527,10 @@ impl<C: Connector> LinkThread<C> {
         send_msg(w, &HostMsg::SetParams(link_params(&self.params)))
     }
 
-    /// Sends parameters, target and start inhibit again (session start,
-    /// MCU restart).
-    fn send_session_state(&mut self, w: &mut dyn Write) -> io::Result<()> {
-        self.send_auto_params(w)?;
-        if let Some(target) = self.target {
-            send_msg(w, &HostMsg::SetTarget { target })?;
-        }
+    /// Sends the start inhibit the HMI requested; checked against the
+    /// status by [`Self::supervise`].
+    fn send_inhibit(&mut self, w: &mut dyn Write) -> io::Result<()> {
+        self.inhibit_sent = Some(Instant::now());
         send_msg(
             w,
             &HostMsg::InhibitStart {
@@ -530,15 +539,27 @@ impl<C: Connector> LinkThread<C> {
         )
     }
 
-    /// Checks pending stop / parameter confirmations against the latest
-    /// status and repeats what is still due. Called once per heartbeat.
+    /// Sends parameters, target and start inhibit again (session start,
+    /// MCU restart).
+    fn send_session_state(&mut self, w: &mut dyn Write) -> io::Result<()> {
+        self.send_auto_params(w)?;
+        if let Some(target) = self.target {
+            send_msg(w, &HostMsg::SetTarget { target })?;
+        }
+        self.send_inhibit(w)
+    }
+
+    /// Checks pending stop / parameter / inhibit confirmations against the
+    /// latest status and repeats what is still due. Called once per
+    /// heartbeat.
     fn supervise(&mut self, w: &mut dyn Write) -> io::Result<()> {
-        let (status_rx, idle, params_set) = {
+        let (status_rx, idle, params_set, mcu_inhibited) = {
             let s = lock(&self.shared.state);
             (
                 s.status_rx,
                 !s.snap.phase.is_active() && s.snap.relays == Relays::Off,
                 s.mcu_params_set,
+                s.mcu_start_inhibited,
             )
         };
         let settle = self.cfg.heartbeat_period;
@@ -566,6 +587,16 @@ impl<C: Connector> LinkThread<C> {
         {
             self.send_auto_params(w)?;
         }
+        // The MCU never confirms `InhibitStart`; a lost frame shows up as
+        // a status with the other state. Stuck *off* would let the remote
+        // START through while a dialog is open, stuck *on* would refuse
+        // every start on the main page.
+        if let Some(t) = self.inhibit_sent
+            && fresh(t)
+            && mcu_inhibited != self.start_inhibited
+        {
+            self.send_inhibit(w)?;
+        }
         self.repeat_stop(w)
     }
 
@@ -576,7 +607,12 @@ impl<C: Connector> LinkThread<C> {
 
     fn set_start_inhibited(&mut self, on: bool) {
         self.start_inhibited = on;
-        self.shared.update(|s| s.snap.start_inhibited = on);
+        self.shared.update(|s| {
+            // During a session the snapshot shows what the MCU reports.
+            if !s.snap.link_ok || s.status_rx.is_none() {
+                s.snap.start_inhibited = on;
+            }
+        });
     }
 
     /// A command while no session is established.
@@ -595,7 +631,10 @@ impl<C: Connector> LinkThread<C> {
         match cmd {
             Cmd::SetParams(p) => self.params = p,
             Cmd::SetTarget(t) => self.set_target(t),
-            Cmd::InhibitStart(on) => self.set_start_inhibited(on),
+            Cmd::InhibitStart(on) => {
+                self.set_start_inhibited(on);
+                return self.send_inhibit(w);
+            }
             // Queued before an operator stop: must not run.
             Cmd::Start if stop_gen < self.sent_stop_gen => {
                 self.shared
@@ -947,6 +986,7 @@ impl ReaderThread {
             s.last_status = Some(now);
             s.status_rx = Some(now);
             s.mcu_params_set = st.params_set;
+            s.mcu_start_inhibited = st.start_inhibited;
             if let Some(g) = gap_us {
                 s.snap.max_latency_us = s.snap.max_latency_us.max(g);
             }

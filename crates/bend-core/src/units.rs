@@ -9,12 +9,16 @@
 //! four-fold.
 //!
 //! The display texts ([`AngleText`], [`LengthText`]) have a resolution of
-//! 0.1. The HMI always formats the *current* value and redraws a field only
-//! when its text changes, so sub-resolution noise causes no redraw and the
-//! display always ends on the correctly rounded current value. (The Python
-//! version instead skipped length changes below 0.1 mm relative to the last
-//! *displayed* value; after a slow approach in small steps that could leave
-//! e.g. `99.9` on screen while the stop stood at 100.0 mm.)
+//! 0.1. The HMI formats the *current* value and redraws a field only when
+//! its text changes, so sub-resolution noise causes no redraw. For the
+//! length it adds a hysteresis of one encoder count around the rounding
+//! boundary (a stop resting on e.g. 100.05 mm whose encoder dithers by one
+//! count would otherwise toggle the text every tick), narrower than a
+//! display step, so the display still ends on the correctly rounded value
+//! after a slow approach. (The Python version instead skipped length
+//! changes below 0.1 mm relative to the last *displayed* value; after a
+//! slow approach in small steps that could leave e.g. `99.9` on screen
+//! while the stop stood at 100.0 mm.)
 
 use core::fmt::{self, Write as _};
 
@@ -219,8 +223,11 @@ mod tests {
         assert_eq!(text(7997), "168.0"); // 99.9625 mm
         assert_eq!(text(8000), "168.0"); // 100.0 mm
         assert_eq!(text(8005), "168.1"); // 100.0625 mm
-        // Same text = nothing to redraw (no flicker from noise).
+        // Same text = nothing to redraw (no flicker from noise). Noise
+        // across a rounding boundary (8003 / 8004 here) is handled by the
+        // HMI's hysteresis.
         assert_eq!(text(7999), text(8001));
+        assert_ne!(text(8003), text(8004));
     }
 
     #[test]

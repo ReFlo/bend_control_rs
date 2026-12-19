@@ -46,8 +46,10 @@ bend-control [--config PFAD] [--simulate | --backend gpio|mcu|sim]
   start, also the hard-wired remote START (`Cmd::InhibitStart`, derived
   from the page in `UiModel::start_inhibited`). Stop is never affected; a
   running bend keeps running when the settings page is opened.
-* Length and angle always show the current value rounded to 0.1; a field
-  is redrawn only when its text changes.
+* Length and angle show the current value rounded to 0.1; a field is
+  redrawn only when its text changes. The length display has a hysteresis
+  of one encoder count around the rounding boundary, so a stop resting on
+  a boundary does not flicker when its encoder dithers by one count.
 * `set_angle` and `stop_offset` (selected stop button) are saved like the
   Python version did (debounced, atomic). A stop position typed on the
   keypad changes the offset in memory only, as in Python.

@@ -21,7 +21,9 @@
 //! 2. The host sends [`HostMsg::SetParams`] (machine parameters in counts;
 //!    the MCU stores nothing permanently), the stored target
 //!    ([`HostMsg::SetTarget`]) and its start inhibit
-//!    ([`HostMsg::InhibitStart`]; the MCU starts inhibited after a reset).
+//!    ([`HostMsg::InhibitStart`]; the MCU starts inhibited after a reset
+//!    and reports its state in [`Status::start_inhibited`], so the host
+//!    repeats a lost `InhibitStart`).
 //! 3. The host sends [`HostMsg::Heartbeat`] every [`HEARTBEAT_PERIOD_MS`].
 //!    If the MCU sees no valid frame for [`LINK_TIMEOUT_MS`], it switches
 //!    the relays off and latches [`BendResult::LinkLost`].
@@ -42,8 +44,8 @@ pub mod crc;
 ///
 /// History: 1 = first version; 2 = [`StartError::StopActive`] (start
 /// refused while the remote STOP is held; before, such a start was
-/// reported as `Finished(Stopped)`); 3 = [`HostMsg::InhibitStart`] and
-/// [`StartError::Inhibited`].
+/// reported as `Finished(Stopped)`); 3 = [`HostMsg::InhibitStart`],
+/// [`StartError::Inhibited`] and [`Status::start_inhibited`].
 pub const PROTO_VERSION: u16 = 3;
 /// Host heartbeat period.
 pub const HEARTBEAT_PERIOD_MS: u32 = 50;
@@ -107,8 +109,9 @@ pub enum HostMsg {
     /// Start inhibit (operator in the settings page or a dialog): while
     /// `on`, [`HostMsg::Start`] and the remote START are refused with
     /// [`StartError::Inhibited`]. Never affects STOP or a running bend.
-    /// Sent at session start, on every change and after an MCU restart.
-    /// Appended last: postcard encodes the variant index.
+    /// Sent at session start, on every change and after an MCU restart,
+    /// and again whenever [`Status::start_inhibited`] shows that the MCU
+    /// holds another state (a lost frame). Appended last: postcard encodes the variant index.
     InhibitStart {
         /// Inhibit starts.
         on: bool,
@@ -167,6 +170,9 @@ pub struct Status {
     pub remote_stop: bool,
     /// Frames with CRC / COBS / decode errors received by the MCU.
     pub rx_errors: u16,
+    /// Starts are inhibited ([`HostMsg::InhibitStart`]; `true` after a
+    /// reset). Lets the host detect and repair a lost `InhibitStart`.
+    pub start_inhibited: bool,
 }
 
 /// Errors when encoding or decoding a frame.
@@ -316,6 +322,7 @@ mod tests {
             remote_start: false,
             remote_stop: true,
             rx_errors: 7,
+            start_inhibited: true,
         }
     }
 

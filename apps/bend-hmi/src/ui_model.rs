@@ -19,12 +19,19 @@
 //! * Five `C` in a row open the settings page.
 //! * The four stop buttons select `offset_0..3`; the selection is stored
 //!   as `stop_offset` (1..4).
-//! * The length and angle fields always show the current value rounded to
-//!   0.1; the GUI redraws a field only when its text changes (see
+//! * The length and angle fields show the current value rounded to 0.1;
+//!   the GUI redraws a field only when its text changes (see
 //!   `ui::apply_view`), so noise below the display resolution causes no
-//!   redraw. (Python skipped length changes below 0.1 mm relative to the
-//!   last *displayed* value, which could leave e.g. `99.9` on screen after
-//!   a slow approach to 100.0 mm.)
+//!   redraw. The length display has a hysteresis of one encoder count (at
+//!   most [`LENGTH_HYSTERESIS_MAX_MM`]) around the rounding boundary: a
+//!   stop resting exactly on a boundary (e.g. 100.05 mm) whose encoder
+//!   dithers by one count keeps its text instead of toggling every tick.
+//!   Computations (stop offset) use the exact length. (Python skipped
+//!   length changes below 0.1 mm relative to the last *displayed* value,
+//!   which could leave e.g. `99.9` on screen after a slow approach to
+//!   100.0 mm; the band here is narrower than a display step, so the
+//!   display ends on the correctly rounded value unless the stop rests
+//!   within one count of a boundary.)
 //! * Negative angles are shown as `0.0°`.
 //! * At start-up the zeroing dialogs ask for the beam and then the stop
 //!   zero position.
@@ -56,6 +63,10 @@ use bend_core::{MachineParams, Settings};
 pub const INIT_ANGLE_TEXT: &str = "Biegewange auf Nullstellung fahren und mit Enter bestätigen";
 /// Text of the zeroing dialog for the stop (from `gui.py`).
 pub const INIT_LENGTH_TEXT: &str = "Anschlag auf Nullstellung fahren und mit Enter bestätigen";
+/// Upper limit of the length display hysteresis (one encoder count, see
+/// [`UiModel::apply_snapshot`]); below half a display step, so a change of
+/// a full 0.1 mm step is always shown.
+pub const LENGTH_HYSTERESIS_MAX_MM: f64 = 0.04;
 /// Text shown in the target field after an invalid entry (as in Python).
 pub const ERROR_TEXT: &str = "Error";
 /// Number of diagnostic messages kept for the diagnosis panel.
@@ -199,8 +210,11 @@ pub struct UiModel {
     set_angle: f64,
     stop_index: u8,
     stop_offset: f64,
-    /// Current length from the encoder in mm (shown rounded to 0.1 mm).
+    /// Current length from the encoder in mm (exact).
     length_mm: f64,
+    /// Length the display is formatted from (rounded to 0.1 mm): follows
+    /// `length_mm` with a hysteresis around the rounding boundary.
+    length_shown: f64,
     angle_deg: f64,
     page: Page,
     init: Option<InitStep>,
@@ -242,6 +256,7 @@ impl UiModel {
             stop_index,
             stop_offset: settings.stop_offset(),
             length_mm: 0.0,
+            length_shown: 0.0,
             angle_deg: 0.0,
             page: Page::Main,
             init: zero_dialogs.then_some(InitStep::Angle { then_length: true }),
@@ -378,6 +393,8 @@ impl UiModel {
             KeypadAction::SetStopPosition(position) => {
                 self.typing = false;
                 self.stop_offset = compute_stop_offset(position, self.length_mm());
+                // Show exactly the entered position.
+                self.length_shown = self.length_mm;
                 Vec::new()
             }
             KeypadAction::StopPositionError(_) => {
@@ -415,6 +432,7 @@ impl UiModel {
         };
         self.stop_index = index;
         self.stop_offset = offset;
+        self.length_shown = self.length_mm;
         if self.keypad.target() == EditTarget::StopPosition && self.typing {
             // The field shows the stop position again: drop the input.
             self.keypad = KeypadModel::new(self.settings.max_angle);
@@ -507,6 +525,40 @@ impl UiModel {
         // only when the rounded value does, and only then the GUI redraws.
         self.angle_deg = self.params.angle_deg(snapshot.angle);
         self.length_mm = self.params.length_mm(snapshot.length);
+        self.length_shown = self.next_length_shown();
+    }
+
+    /// The length to format the display from after a new `length_mm`.
+    ///
+    /// A new rounded value is shown only if the current length lies more
+    /// than one encoder count (at most [`LENGTH_HYSTERESIS_MAX_MM`]) beyond
+    /// the rounding boundary of the value on screen. Otherwise a stop
+    /// resting on a boundary whose encoder dithers by one count would
+    /// toggle the text (and the redraw) every tick.
+    fn next_length_shown(&self) -> f64 {
+        let text = |length| {
+            LengthText {
+                length,
+                stop_offset: self.stop_offset,
+            }
+            .to_string()
+        };
+        let shown = text(self.length_shown);
+        if text(self.length_mm) == shown {
+            return self.length_mm;
+        }
+        let Ok(shown_value) = shown.parse::<f64>() else {
+            return self.length_mm;
+        };
+        let band = self.params.length_mm(1).abs().min(LENGTH_HYSTERESIS_MAX_MM);
+        // Half a display step to the boundary, plus the band; the epsilon
+        // keeps a value exactly one count past the boundary inside.
+        let distance = (self.length_mm + self.stop_offset - shown_value).abs();
+        if distance < 0.05 + band + 1e-6 {
+            self.length_shown
+        } else {
+            self.length_mm
+        }
     }
 
     /// An event from the machine.
@@ -657,7 +709,7 @@ impl UiModel {
             self.keypad.input().to_owned()
         } else {
             LengthText {
-                length: self.length_mm(),
+                length: self.length_shown,
                 stop_offset: self.stop_offset,
             }
             .to_string()
@@ -1064,6 +1116,60 @@ mod tests {
         keys(&mut m, &["5", "0", "0", "Enter"]);
         assert!((m.stop_offset() - 400.0).abs() < 1e-9);
         assert_eq!(m.anschlag_text(), "500.0");
+    }
+
+    #[test]
+    fn length_dithering_on_a_rounding_boundary_does_not_toggle_the_text() {
+        // x4, divisor 20: one count is 0.0125 mm, so the boundary 100.05 mm
+        // falls exactly on count 8004.
+        let mut m = model();
+        let snap = |m: &mut UiModel, counts: i64| {
+            let s = Snapshot {
+                length: counts,
+                ..*m.snapshot()
+            };
+            m.apply_snapshot(&s);
+            m.anschlag_text()
+        };
+        let raw = |m: &UiModel, counts: i64| {
+            LengthText {
+                length: m.params().length_mm(counts),
+                stop_offset: m.stop_offset(),
+            }
+            .to_string()
+        };
+        // The two counts really are on both sides of the boundary.
+        assert_eq!(raw(&m, 8003), "168.0");
+        assert_eq!(raw(&m, 8004), "168.1");
+
+        // Approached from below: stays on "168.0".
+        assert_eq!(snap(&mut m, 8000), "168.0");
+        for _ in 0..5 {
+            assert_eq!(snap(&mut m, 8004), "168.0");
+            assert_eq!(snap(&mut m, 8003), "168.0");
+        }
+        // The exact length is still used for computations.
+        assert_eq!(snap(&mut m, 8004), "168.0");
+        assert!((m.length_mm() - 100.05).abs() < 1e-9);
+        // One count past the boundary is still inside the band, two are
+        // shown.
+        assert_eq!(snap(&mut m, 8005), "168.0");
+        assert_eq!(snap(&mut m, 8006), "168.1");
+
+        // Approached from above: stays on "168.1".
+        assert_eq!(snap(&mut m, 8010), "168.1");
+        for _ in 0..5 {
+            assert_eq!(snap(&mut m, 8003), "168.1");
+            assert_eq!(snap(&mut m, 8004), "168.1");
+        }
+        // A real move of a display step is shown at once.
+        assert_eq!(snap(&mut m, 8000), "168.0");
+        assert_eq!(snap(&mut m, 8008), "168.1");
+
+        // A stop button shows the exact length with the new offset.
+        assert_eq!(snap(&mut m, 8003), "168.1");
+        m.select_stop(2);
+        assert_eq!(m.anschlag_text(), raw(&m, 8003));
     }
 
     #[test]

@@ -27,10 +27,10 @@ pub fn host_msg(cmd: Cmd, target: Option<i64>) -> Option<HostMsg> {
     })
 }
 
-/// Copies the MCU state of `st` into `snap`. Host-side fields (`target`,
-/// `start_inhibited`, `link_ok`, `max_latency_us`, `firmware`, `seq`) are
-/// left alone; the
-/// MCU counts in hardware, so no edges are ever lost (`lost_edges_* = 0`).
+/// Copies the MCU state of `st` into `snap`, including the start inhibit
+/// the MCU actually holds. Host-side fields (`target`, `link_ok`,
+/// `max_latency_us`, `firmware`, `seq`) are left alone; the MCU counts in
+/// hardware, so no edges are ever lost (`lost_edges_* = 0`).
 pub fn apply_status(snap: &mut Snapshot, st: &Status) {
     snap.backend = Some(Backend::Mcu);
     snap.angle = st.angle;
@@ -43,6 +43,7 @@ pub fn apply_status(snap: &mut Snapshot, st: &Status) {
     snap.last_result = st.last_result;
     snap.remote_start = st.remote_start;
     snap.remote_stop = st.remote_stop;
+    snap.start_inhibited = st.start_inhibited;
     snap.lost_edges_angle = 0;
     snap.lost_edges_length = 0;
 }
@@ -130,6 +131,7 @@ mod tests {
             remote_start: true,
             remote_stop: false,
             rx_errors: 2,
+            start_inhibited: false,
         };
         let mut snap = Snapshot {
             target: 99,
@@ -150,9 +152,10 @@ mod tests {
         assert_eq!(snap.last_result, Some(BendResult::Stall));
         assert!(snap.remote_start && !snap.remote_stop);
         assert_eq!(snap.lost_edges_angle, 0);
+        // The inhibit the MCU holds, not the one the host requested.
+        assert!(!snap.start_inhibited);
         // Host-side fields untouched.
         assert_eq!(snap.target, 99);
-        assert!(snap.start_inhibited);
         assert!(snap.link_ok);
         assert_eq!(snap.max_latency_us, 5000);
     }

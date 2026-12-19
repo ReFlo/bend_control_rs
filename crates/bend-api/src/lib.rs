@@ -49,9 +49,11 @@ pub enum Cmd {
     ZeroLength,
     /// Clear a latched fault.
     Acknowledge,
-    /// Start inhibit: `true` while the operator has the settings page, a
-    /// zeroing dialog or the fault page open, `false` on the main page.
-    /// While set, [`Cmd::Start`] and the remote START are refused with
+    /// Start inhibit: `true` while the operator has the settings page or a
+    /// zeroing dialog open, `false` on the main page. (The start-up fault
+    /// screen runs without a machine, so there is nothing to inhibit; an
+    /// STM32 left behind latches `LinkLost`, or starts inhibited after a
+    /// reset.) While set, [`Cmd::Start`] and the remote START are refused with
     /// [`StartError::Inhibited`]; STOP and a running bend are not affected.
     /// Never rejected.
     InhibitStart(bool),
@@ -116,7 +118,7 @@ pub struct Snapshot {
     /// Remote stop input active.
     pub remote_stop: bool,
     /// Starts are inhibited ([`Cmd::InhibitStart`]); for `mcu` the state
-    /// the host requested.
+    /// the MCU reports (the host's own state while the link is down).
     pub start_inhibited: bool,
     /// Detected lost encoder edges (angle) since the last zeroing.
     pub lost_edges_angle: u32,

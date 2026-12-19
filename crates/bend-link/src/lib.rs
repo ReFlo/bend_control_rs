@@ -25,7 +25,9 @@
 //! down is the first frame of the next connection), and a bend that was
 //! running when the host lost the link is stopped by the host as well. An
 //! MCU restart with the connection kept open is detected (uptime going
-//! backwards) and parameters, target and start inhibit are sent again.
+//! backwards) and parameters, target and start inhibit are sent again. The
+//! start inhibit is checked against the state the MCU reports in every
+//! status and sent again when a frame was lost.
 //!
 //! The control path runs on the MCU; this crate is supervision and
 //! display only and may allocate.

@@ -27,7 +27,9 @@
 //!   **inhibited** until the host sends its state in the session start
 //!   sequence (it is not zeroed then anyway, so nothing is lost; but a
 //!   START pressed while the HMI shows a dialog can never slip through
-//!   between an MCU reset and the host noticing it).
+//!   between an MCU reset and the host noticing it). The state is reported
+//!   in [`bend_proto::Status::start_inhibited`], so the host notices and
+//!   repeats a lost `InhibitStart`.
 //! * Remote START must be released once and then be active continuously
 //!   for [`START_DEBOUNCE_US`]; it starts with the target stored by
 //!   [`HostMsg::SetTarget`] / [`HostMsg::Start`].
@@ -500,6 +502,7 @@ impl Controller {
             remote_start: self.inputs.remote_start,
             remote_stop: self.inputs.remote_stop,
             rx_errors: self.rx_errors,
+            start_inhibited: self.start_inhibited,
         }
     }
 

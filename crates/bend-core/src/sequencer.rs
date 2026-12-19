@@ -133,9 +133,10 @@ pub enum StartError {
     /// Appended last so the wire encoding of the other variants is
     /// unchanged.
     StopActive,
-    /// Starts are inhibited because the operator has the settings page, a
-    /// zeroing dialog or a fault page open on the HMI (see
-    /// `bend_api::Cmd::InhibitStart`). Reported by the runtimes, not by
+    /// Starts are inhibited because the operator has the settings page or
+    /// a zeroing dialog open on the HMI (see `bend_api::Cmd::InhibitStart`;
+    /// the start-up fault screen runs without a machine, so there is
+    /// nothing to inhibit). Reported by the runtimes, not by
     /// [`BendSequencer::start`]. Never affects STOP or a running bend.
     /// Appended last (wire encoding).
     Inhibited,

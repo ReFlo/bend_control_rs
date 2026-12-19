@@ -601,13 +601,14 @@ fn start_inhibit_is_sent_at_session_start_on_change_and_on_reconnect() {
         .iter()
         .position(|m| *m == HostMsg::InhibitStart { on: false });
     assert!(params < inhibit, "{log:?}");
-    assert!(!r.link.snapshot().start_inhibited);
+    // The snapshot shows what the MCU reports.
+    assert!(wait_snapshot(&r.link, SOON, |s| !s.start_inhibited));
 
     // Every change goes out; a start is then refused by the MCU.
     prepare(&mut r, 400);
     r.link.send(Cmd::InhibitStart(true));
     assert!(wait_until(SOON, || r.fake.view().start_inhibited));
-    assert!(r.link.snapshot().start_inhibited);
+    assert!(wait_snapshot(&r.link, SOON, |s| s.start_inhibited));
     r.link.send(Cmd::Start);
     let e = r.events.wait_for(&r.link, SOON, |e| {
         matches!(
@@ -646,7 +647,63 @@ fn start_inhibit_is_sent_at_session_start_on_change_and_on_reconnect() {
         "{:?}",
         fake2.log()
     );
-    assert!(r.link.snapshot().start_inhibited);
+    assert!(wait_snapshot(&r.link, SOON, |s| s.start_inhibited));
+}
+
+#[test]
+fn a_lost_start_inhibit_frame_is_repaired_from_the_status() {
+    let mut r = rig(FakeConfig::default(), link_config());
+    up(&mut r);
+    prepare(&mut r, 400);
+    assert!(wait_until(SOON, || !r.fake.view().start_inhibited));
+    assert!(wait_snapshot(&r.link, SOON, |s| !s.start_inhibited));
+
+    // Stuck off: the operator opens a dialog, the frame is lost. The
+    // status still shows the MCU uninhibited, so the host sends it again
+    // and a start is refused.
+    r.fake.drop_inhibits(1);
+    r.link.send(Cmd::InhibitStart(true));
+    assert!(wait_until(SOON, || r.fake.view().dropped_inhibits == 1));
+    assert!(wait_until(SOON, || r.fake.view().start_inhibited));
+    assert!(r.fake.log().contains(&HostMsg::InhibitStart { on: true }));
+    assert!(wait_snapshot(&r.link, SOON, |s| s.start_inhibited));
+    r.link.send(Cmd::Start);
+    let e = r.events.wait_for(&r.link, SOON, |e| {
+        matches!(
+            e,
+            MachineEvent::StartRejected(_) | MachineEvent::Finished(_)
+        )
+    });
+    assert_eq!(e, Some(MachineEvent::StartRejected(StartError::Inhibited)));
+    assert_eq!(r.fake.view().relays, Relays::Off);
+
+    // Stuck on: the dialog is closed, the frame is lost. Repaired as
+    // well, and the next start runs.
+    r.fake.drop_inhibits(1);
+    r.link.send(Cmd::InhibitStart(false));
+    assert!(wait_until(SOON, || r.fake.view().dropped_inhibits == 2));
+    assert!(wait_until(SOON, || !r.fake.view().start_inhibited));
+    assert!(wait_snapshot(&r.link, SOON, |s| !s.start_inhibited));
+    r.link.send(Cmd::Start);
+    let e = r.events.wait_for(&r.link, SOON, |e| {
+        matches!(
+            e,
+            MachineEvent::StartRejected(_) | MachineEvent::Finished(_)
+        )
+    });
+    assert_eq!(e, Some(MachineEvent::Finished(BendResult::Done)));
+
+    // Once the states agree, nothing is repeated.
+    let sent = |r: &Rig| {
+        r.fake
+            .log()
+            .iter()
+            .filter(|m| matches!(m, HostMsg::InhibitStart { .. }))
+            .count()
+    };
+    let before = sent(&r);
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(sent(&r), before, "{:?}", r.fake.log());
 }
 
 #[test]
