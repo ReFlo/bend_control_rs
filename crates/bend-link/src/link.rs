@@ -22,10 +22,18 @@
 //!
 //! An MCU restart without a broken connection (reset button, brown-out,
 //! watchdog) is recognised by its uptime going backwards, or by
-//! `params_set` turning false; parameters and target are then sent again.
+//! `params_set` turning false; parameters, target and start inhibit are
+//! then sent again.
 //! The `SetParams` the host sends by itself (session start, restart) is
 //! repeated when the MCU rejects it (a bend still running) or does not
 //! confirm it, as soon as the MCU is idle.
+//!
+//! The start inhibit ([`Cmd::InhibitStart`]) is host state like the
+//! target: kept while the link is down, shown in
+//! [`Snapshot::start_inhibited`], sent on every change and in the session
+//! start sequence after `Hello` (with `SetParams` / `SetTarget`), and again
+//! after an MCU restart (the MCU starts inhibited after a reset). It starts
+//! as *not inhibited*; the HMI sends its state with its first commands.
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
@@ -202,10 +210,10 @@ fn send_msg(w: &mut dyn Write, msg: &HostMsg) -> io::Result<()> {
 /// background and keep reconnecting until [`Machine::shutdown`]. While the
 /// link is down, [`Snapshot::link_ok`] is `false`, the other snapshot
 /// fields keep the last reported values, and commands other than
-/// [`Cmd::Stop`], [`Cmd::SetParams`] and [`Cmd::SetTarget`] are rejected.
-/// The MCU switches the relays off by itself when the heartbeat is
-/// missing. Parameters and target are stored and sent again on every
-/// (re)connect.
+/// [`Cmd::Stop`], [`Cmd::SetParams`], [`Cmd::SetTarget`] and
+/// [`Cmd::InhibitStart`] are rejected. The MCU switches the relays off by
+/// itself when the heartbeat is missing. Parameters, target and start
+/// inhibit are stored and sent again on every (re)connect.
 pub struct McuLink {
     shared: Arc<Shared>,
     tx: Sender<Input>,
@@ -247,6 +255,7 @@ impl McuLink {
             tx: tx.clone(),
             params,
             target: None,
+            start_inhibited: false,
             sent_stop_gen: 0,
             stop_unconfirmed: None,
             params_pending: None,
@@ -353,6 +362,8 @@ struct LinkThread<C> {
     tx: Sender<Input>,
     params: MachineParams,
     target: Option<i64>,
+    /// Start inhibit requested by the HMI ([`Cmd::InhibitStart`]).
+    start_inhibited: bool,
     sent_stop_gen: u64,
     /// A stop was sent (first send at this instant, reset on every new
     /// connection) and no status has confirmed it yet: repeated with
@@ -504,13 +515,19 @@ impl<C: Connector> LinkThread<C> {
         send_msg(w, &HostMsg::SetParams(link_params(&self.params)))
     }
 
-    /// Sends parameters and target again (session start, MCU restart).
-    fn send_params_and_target(&mut self, w: &mut dyn Write) -> io::Result<()> {
+    /// Sends parameters, target and start inhibit again (session start,
+    /// MCU restart).
+    fn send_session_state(&mut self, w: &mut dyn Write) -> io::Result<()> {
         self.send_auto_params(w)?;
         if let Some(target) = self.target {
             send_msg(w, &HostMsg::SetTarget { target })?;
         }
-        Ok(())
+        send_msg(
+            w,
+            &HostMsg::InhibitStart {
+                on: self.start_inhibited,
+            },
+        )
     }
 
     /// Checks pending stop / parameter confirmations against the latest
@@ -557,11 +574,17 @@ impl<C: Connector> LinkThread<C> {
         self.shared.update(|s| s.snap.target = t);
     }
 
+    fn set_start_inhibited(&mut self, on: bool) {
+        self.start_inhibited = on;
+        self.shared.update(|s| s.snap.start_inhibited = on);
+    }
+
     /// A command while no session is established.
     fn handle_offline(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::SetParams(p) => self.params = p,
             Cmd::SetTarget(t) => self.set_target(t),
+            Cmd::InhibitStart(on) => self.set_start_inhibited(on),
             Cmd::Stop => {}
             other => self.shared.push_event(MachineEvent::CommandRejected(other)),
         }
@@ -572,6 +595,7 @@ impl<C: Connector> LinkThread<C> {
         match cmd {
             Cmd::SetParams(p) => self.params = p,
             Cmd::SetTarget(t) => self.set_target(t),
+            Cmd::InhibitStart(on) => self.set_start_inhibited(on),
             // Queued before an operator stop: must not run.
             Cmd::Start if stop_gen < self.sent_stop_gen => {
                 self.shared
@@ -718,9 +742,7 @@ impl<C: Connector> LinkThread<C> {
         });
         accepted.store(true, Ordering::SeqCst);
         // A stop still pending goes before the parameters.
-        let r = self
-            .flush_stop(w)
-            .and_then(|()| self.send_params_and_target(w));
+        let r = self.flush_stop(w).and_then(|()| self.send_session_state(w));
         if let Err(e) = r {
             return self.write_failed(&e);
         }
@@ -786,7 +808,7 @@ impl<C: Connector> LinkThread<C> {
                     let r = self
                         .flush_stop(w)
                         .and_then(|()| self.repeat_stop(w))
-                        .and_then(|()| self.send_params_and_target(w));
+                        .and_then(|()| self.send_session_state(w));
                     if let Err(e) = r {
                         return self.write_failed(&e);
                     }

@@ -168,19 +168,19 @@ fn length_follows_the_stop_and_manual_position_sets_offset() {
     let mut h = Harness::new("length", true);
     h.zero();
     h.ctrl.input(UiInput::Sim(SimAction::MoveStop(100)));
-    // The display ignores changes below 0.1 mm (as in Python), so it may
-    // keep a value read during the movement that is up to 0.1 mm short of
-    // the final 100 mm (depends on thread timing, e.g. on Windows).
-    h.wait_for("stop at 100 mm", |c, _| {
-        c.model().snapshot().length == 8000 && (c.model().length_mm() - 100.0).abs() < 0.1
+    h.wait_for("stop at 100 mm", |c, _| c.view().anschlag_text == "168.0");
+    // The display always ends on the current value, however the slow
+    // movement was sampled on the way.
+    h.wait_for("stop settled at 100 mm", |c, _| {
+        c.model().snapshot().length == 8000
     });
-    let shown = h.ctrl.model().length_mm();
-    assert_eq!(h.ctrl.view().anschlag_text, format!("{:.1}", shown + 68.0));
+    assert_eq!(h.ctrl.view().anschlag_text, "168.0");
+    assert_eq!(h.ctrl.model().length_mm(), 100.0);
     h.ctrl.input(UiInput::SelectEdit(EditTarget::StopPosition));
     h.keys("500");
     assert_eq!(h.ctrl.view().anschlag_text, "500");
     h.keys("\n");
-    assert!((h.ctrl.model().stop_offset() - (500.0 - shown)).abs() < 1e-9);
+    assert!((h.ctrl.model().stop_offset() - 400.0).abs() < 1e-9);
     assert_eq!(h.ctrl.view().anschlag_text, "500.0");
 }
 
@@ -291,4 +291,47 @@ fn lost_angle_edges_need_new_zeroing() {
     assert_eq!(h.ctrl.view().init_text, None);
     h.wait_for("still zeroed", |c, _| c.model().snapshot().angle_zeroed);
     assert!(h.ctrl.view().status_ok);
+}
+
+#[test]
+fn remote_start_is_refused_while_settings_or_a_dialog_is_open() {
+    let mut h = Harness::new("inhibit", true);
+    // Start-up zeroing dialog open: the remote START is refused.
+    h.wait_for("connected", |c, _| c.model().snapshot().start_inhibited);
+    h.ctrl.input(UiInput::Sim(SimAction::RemoteStart));
+    h.wait_for("rejection in the dialog", |c, _| {
+        c.view().banner_text == "Start abgelehnt: Einstellungen oder Dialog geöffnet"
+    });
+    h.zero();
+    h.wait_for("released after zeroing", |c, _| {
+        !c.model().snapshot().start_inhibited
+    });
+
+    // Settings page open: refused, no relay.
+    h.ctrl.input(UiInput::DismissBanner);
+    h.keys("CCCCC");
+    h.wait_for("inhibited", |c, _| c.model().snapshot().start_inhibited);
+    h.ctrl.input(UiInput::Sim(SimAction::RemoteStart));
+    h.wait_for("rejection on the settings page", |c, _| {
+        c.view().banner_text == "Start abgelehnt: Einstellungen oder Dialog geöffnet"
+    });
+    assert_eq!(h.sim.relays(), Relays::Off);
+    assert_eq!(h.ctrl.model().snapshot().phase, PhaseKind::Idle);
+
+    // Back on the main page: the remote START works, STOP as always.
+    h.ctrl.input(UiInput::SettingsDone);
+    h.wait_for("released", |c, _| !c.model().snapshot().start_inhibited);
+    h.ctrl.input(UiInput::Sim(SimAction::RemoteStart));
+    h.wait_for("remote start", |_, sim| sim.relays() == Relays::Up);
+    // Opening the settings page during the bend does not stop it ...
+    h.keys("CCCCC");
+    h.wait_for("inhibited during the bend", |c, _| {
+        c.model().snapshot().start_inhibited
+    });
+    assert_eq!(h.sim.relays(), Relays::Up);
+    // ... and Stop ends it from there.
+    h.ctrl.input(UiInput::Stop);
+    h.wait_for("stopped", |c, sim| {
+        sim.relays() == Relays::Off && c.view().banner_text == "Biegung gestoppt"
+    });
 }

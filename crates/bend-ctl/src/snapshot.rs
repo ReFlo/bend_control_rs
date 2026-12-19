@@ -163,6 +163,7 @@ const F_LENGTH_ZEROED: u8 = 2;
 const F_REMOTE_START: u8 = 4;
 const F_REMOTE_STOP: u8 = 8;
 const F_LINK_OK: u8 = 16;
+const F_START_INHIBITED: u8 = 32;
 const FW_PRESENT: u32 = 1 << 24;
 
 fn encode(s: &Snapshot) -> [u64; WORDS] {
@@ -177,6 +178,7 @@ fn encode(s: &Snapshot) -> [u64; WORDS] {
         (s.remote_start, F_REMOTE_START),
         (s.remote_stop, F_REMOTE_STOP),
         (s.link_ok, F_LINK_OK),
+        (s.start_inhibited, F_START_INHIBITED),
     ] {
         if on {
             flags |= bit;
@@ -219,6 +221,7 @@ fn decode(w: &[u64; WORDS]) -> Snapshot {
         target: w[2] as i64,
         remote_start: flags & F_REMOTE_START != 0,
         remote_stop: flags & F_REMOTE_STOP != 0,
+        start_inhibited: flags & F_START_INHIBITED != 0,
         lost_edges_angle: w[3] as u32,
         lost_edges_length: (w[3] >> 32) as u32,
         link_ok: flags & F_LINK_OK != 0,
@@ -253,6 +256,7 @@ mod tests {
             target: i.wrapping_mul(3),
             remote_start: n.is_multiple_of(5),
             remote_stop: n.is_multiple_of(7),
+            start_inhibited: n.is_multiple_of(3),
             lost_edges_angle: n as u32,
             lost_edges_length: (n as u32).wrapping_add(1),
             link_ok: true,

@@ -114,9 +114,12 @@ fn operator_flow_on_the_real_window() {
         fake.sent(),
         vec![
             Cmd::SetTarget(2236),
+            // starts inhibited while the zeroing dialogs are open
+            Cmd::InhibitStart(true),
             Cmd::Stop,
             Cmd::ZeroAngle,
-            Cmd::ZeroLength
+            Cmd::ZeroLength,
+            Cmd::InhibitStart(false),
         ]
     );
     // main page: Stop at the position of the Python version
@@ -212,6 +215,9 @@ fn operator_flow_on_the_real_window() {
         click(w, "C");
     }
     assert_eq!(w.get_page(), 1);
+    // settings page: starts inhibited (also the remote START), Start off
+    assert_eq!(fake.sent().last(), Some(&Cmd::InhibitStart(true)));
+    assert!(!w.get_start_enabled());
     assert!(w.get_diag_text().contains("Backend: sim (Simulator)"));
     // settings page: Stop and a latched fault are visible there, too
     assert_eq!(button(w, "Stop").absolute_position().x, 835.0);
@@ -229,14 +235,20 @@ fn operator_flow_on_the_real_window() {
     assert_eq!(fake.sent().last(), Some(&Cmd::ZeroAngle));
     click(w, "Fertig");
     assert_eq!(w.get_page(), 0);
+    assert_eq!(fake.sent().last(), Some(&Cmd::InhibitStart(false)));
 
-    // a rejected zeroing reopens the dialog
+    // a rejected zeroing reopens the dialog (and inhibits starts again)
     fake.push_event(MachineEvent::CommandRejected(Cmd::ZeroAngle));
     ui.tick();
     assert!(w.get_init_visible());
     assert_eq!(w.get_init_text(), INIT_ANGLE_TEXT);
+    assert_eq!(fake.sent().last(), Some(&Cmd::InhibitStart(true)));
     click(w, "Bestätigen");
     assert!(!w.get_init_visible());
+    assert_eq!(
+        fake.sent()[fake.sent().len() - 2..],
+        [Cmd::ZeroAngle, Cmd::InhibitStart(false)]
+    );
 
     // start-up fault page (settings / machine failed): message, no Stop
     drop(ui);

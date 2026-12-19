@@ -10,7 +10,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use bend_api::{Cmd, Machine, MachineEvent, MachineParams, Snapshot};
-use bend_core::{BendResult, BendSequencer, Relays, SeqParams};
+use bend_core::{BendResult, BendSequencer, Relays, SeqParams, StartError};
 use bend_link::mem::{PipeControl, PipeEnd, duplex};
 use bend_link::{LinkConfig, McuLink, mem::MemConnector};
 use bend_proto::{
@@ -95,6 +95,8 @@ pub struct FakeView {
     pub stops: u32,
     /// Number of `SetParams` frames handled (accepted or rejected).
     pub set_params: u32,
+    /// Starts inhibited (like the real MCU: `true` after a reset).
+    pub start_inhibited: bool,
 }
 
 struct FakeShared {
@@ -221,6 +223,7 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
     let mut rejected_params = 0;
     let mut stops = 0;
     let mut set_params = 0;
+    let mut start_inhibited = true;
     let mut out: Vec<McuMsg> = Vec::new();
 
     while !sh.stop.load(Ordering::SeqCst) {
@@ -235,6 +238,7 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
             status_seq = 0;
             params_set = false;
             length_zeroed = false;
+            start_inhibited = true;
             out.clear();
         }
         let mut msgs = Vec::new();
@@ -284,10 +288,13 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
                     }
                 }
                 HostMsg::Start { target } => {
-                    if let Err(e) = seq.start(target, angle, now_us) {
+                    if start_inhibited {
+                        out.push(McuMsg::StartRejected(StartError::Inhibited));
+                    } else if let Err(e) = seq.start(target, angle, now_us) {
                         out.push(McuMsg::StartRejected(e));
                     }
                 }
+                HostMsg::InhibitStart { on } => start_inhibited = on,
                 HostMsg::Stop => {
                     stops += 1;
                     if let Some(r) = seq.stop() {
@@ -394,6 +401,7 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
             rejected_params,
             stops,
             set_params,
+            start_inhibited,
         };
         if !ok {
             break;

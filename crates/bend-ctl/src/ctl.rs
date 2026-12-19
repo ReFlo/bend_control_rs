@@ -33,6 +33,13 @@
 //! is stuck since power-up. Every level read that shows STOP active stops
 //! a running bend (backup for a lost edge).
 //!
+//! **Start inhibit:** while [`Cmd::InhibitStart`]`(true)` is in effect (the
+//! operator has the settings page or a zeroing dialog open), every start –
+//! HMI or remote – is refused with [`StartError::Inhibited`]. The inhibit
+//! changes nothing for STOP and does not end a running bend. The loop
+//! starts *not* inhibited: the HMI sends its state with its first commands,
+//! and before the angle is zeroed every start is refused anyway.
+//!
 //! Nothing in an iteration allocates; all buffers are fixed-size.
 
 use std::sync::Arc;
@@ -256,6 +263,8 @@ pub struct ControlLoop<I: Io> {
     length_invert: bool,
     length_zeroed: bool,
     target: i64,
+    /// Starts refused ([`Cmd::InhibitStart`]).
+    start_inhibited: bool,
     config: CtlConfig,
     cmd_rx: Consumer<Cmd>,
     ev_tx: Producer<CtlEvent>,
@@ -307,6 +316,7 @@ impl<I: Io> ControlLoop<I> {
             length_invert: params.length_invert,
             length_zeroed: false,
             target: 0,
+            start_inhibited: false,
             config,
             cmd_rx,
             ev_tx,
@@ -587,6 +597,10 @@ impl<I: Io> ControlLoop<I> {
                 ok
             }
             Cmd::Acknowledge => self.seq.acknowledge(),
+            Cmd::InhibitStart(on) => {
+                self.start_inhibited = on;
+                true
+            }
         };
         if !accepted {
             self.emit(CtlEvent::CommandRejected(cmd));
@@ -645,6 +659,10 @@ impl<I: Io> ControlLoop<I> {
         }
         if self.remote_stop {
             self.emit(CtlEvent::StartRejected(StartError::StopActive));
+            return;
+        }
+        if self.start_inhibited {
+            self.emit(CtlEvent::StartRejected(StartError::Inhibited));
             return;
         }
         match self.seq.start(self.target, self.angle.count(), now) {
@@ -723,6 +741,7 @@ impl<I: Io> ControlLoop<I> {
             target: self.target,
             remote_start: self.remote_start,
             remote_stop: self.remote_stop,
+            start_inhibited: self.start_inhibited,
             lost_edges_angle: self.angle.illegal().saturating_add(self.angle_gaps),
             lost_edges_length: self.length.illegal().saturating_add(self.length_gaps),
             link_ok,

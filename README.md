@@ -160,6 +160,19 @@ oder ein Nullbefehl abgelehnt wurde (z. B. weil die Verbindung zum STM32
 noch nicht stand). Daneben geht es jederzeit über die Einstellungsseite
 (`CCCCC`, dann „Winkel nullen“ bzw. „Anschlag nullen“).
 
+**Start-Sperre:** Solange die Einstellungsseite oder ein
+Nullstellungs-Dialog offen ist, lehnt die Steuerung jeden Start ab – auch
+den fest verdrahteten Fern-START – mit der Meldung „Start abgelehnt:
+Einstellungen oder Dialog geöffnet“; die Start-Taste ist dann ausgegraut.
+Erst zurück auf der Hauptseite ist ein Start wieder möglich. Die Sperre
+wirkt nie auf STOPP: Die STOPP-Taste bleibt auf jeder Seite erreichbar,
+Fern-STOPP wirkt wie immer. Eine laufende Biegung wird durch das Öffnen der
+Einstellungsseite nicht unterbrochen (Nullen ist während einer Biegung ohnehin
+nicht möglich). Der Zustand steht in der Diagnose („Start-Sperre“). Der
+STM32 (Variante B) startet nach einem Reset gesperrt, bis der Pi beim
+Verbindungsaufbau seinen Zustand schickt; die Start-Fehlerseite (keine
+Steuerung gestartet) kann ohnehin nichts starten.
+
 ### Variante B – Raspberry Pi + STM32F103 „Blue Pill“ (Produktionsziel)
 
 Der Mikrocontroller zählt beide Encoder **in Hardware**: TIM4 (PB6/PB7,
@@ -186,7 +199,11 @@ einer Verbindungsunterbrechung wird beim Wiederaufbau als erstes gesendet;
 verliert der Pi die Verbindung während einer Biegung, stoppt er sie
 ebenfalls. Startet der STM32 neu, ohne dass die Verbindung abreißt (Reset,
 Unterspannung, Watchdog), erkennt der Pi das an der Laufzeit, sendet
-Parameter und Sollwinkel erneut und meldet „Steuerung wurde neu gestartet“.
+Parameter, Sollwinkel und Start-Sperre erneut und meldet „Steuerung wurde
+neu gestartet“. Pi und STM32 müssen dieselbe Protokollversion haben
+(derzeit 3); nach einem Update der Oberfläche also auch die Firmware neu
+flashen, sonst meldet die Oberfläche „Protokollversion der Steuerung …
+passt nicht“.
 
 Verbindung wahlweise per UART (GPIO14/15 ↔ PA3/PA2, 921 600 Bd, Standard)
 oder USB-CDC (`/dev/bend-mcu`). Details, Pinbelegung, Pegelwandler und
@@ -452,7 +469,12 @@ Reichweite. Den Dienst während der Messungen stoppen:
 - [ ] STOPP-Taste in der Oberfläche → Relais sofort aus, „Biegung gestoppt“.
       Die STOPP-Taste ist nie ausgegraut und auch auf der Einstellungsseite
       und in den Nullstellungs-Dialogen sichtbar (unten rechts); dort
-      ebenfalls prüfen (Fern-START während der Dialog offen ist).
+      ebenfalls prüfen (Biegung per Fern-START starten, dann `CCCCC`:
+      die Biegung läuft weiter, STOPP beendet sie).
+- [ ] Einstellungsseite bzw. Nullstellungs-Dialog offen, Fern-START
+      drücken → kein Relais zieht an, Meldung „Start abgelehnt:
+      Einstellungen oder Dialog geöffnet“; nach „Fertig“ startet Fern-START
+      wieder.
 - [ ] Fern-STOPP → Relais sofort aus (Variante B: mit Oszilloskop
       Flanke → Relais messen).
 - [ ] Fern-STOPP gedrückt halten, dann START in der Oberfläche und
@@ -521,7 +543,8 @@ Bewusste, sicherheitsbezogene Verhaltensänderungen:
 | Schrittverlust | unbemerkt | erkannt → „Encoderfehler – Winkel neu nullen“ (Winkel) bzw. Anschlag nicht mehr genullt |
 | Fehlerergebnisse | Fertig, Gestoppt, Stillstand, Zeitüberschreitung | zusätzlich **Encoderfehler, Maximalwinkel überschritten, Falsche Bewegungsrichtung, Verbindung zur Steuerung verloren, Watchdog ausgelöst**; die vier letzten sind gespeichert und müssen mit „Quittieren“ bestätigt werden |
 | STOPP | Glitch-Filter 100 µs, dann Callback | **ohne Entprellung**: erste Flanke → Relais aus (Variante B im Interrupt); solange STOPP gedrückt ist, wird jeder Start abgelehnt („STOPP ist gedrückt“) und eine laufende Biegung gestoppt |
-| Fern-START | Glitch-Filter 300 µs, dann Callback | 300 µs Nachprüfung ab der Flanke (gleiche Störfestigkeit), Start mit dem gespeicherten Sollwinkel |
+| Fern-START | Glitch-Filter 300 µs, dann Callback | 300 µs Nachprüfung ab der Flanke (gleiche Störfestigkeit), Start mit dem gespeicherten Sollwinkel; **gesperrt, solange Einstellungsseite oder Nullstellungs-Dialog offen ist** |
+| Anzeige Länge | Änderungen < 0,1 mm gegenüber dem zuletzt angezeigten Wert werden nicht neu gezeichnet (nach langsamer Anfahrt konnte z. B. 99,9 statt 100,0 stehen bleiben) | Länge und Winkel zeigen immer den aktuellen, auf 0,1 gerundeten Wert; neu gezeichnet wird nur, wenn sich der angezeigte Text ändert |
 | Relais | zwei unabhängige Ausgänge | Typ `Relays {Off, Up, Down}`: beide gleichzeitig unmöglich, ≥ 50 ms Totzeit vor jedem Richtungswechsel (auch AB → Neustart AUF) |
 | Absturz / Hänger | Relais bleiben im letzten Zustand | Supervisor (50 ms), systemd-Watchdog (1 s), Panic-Hook, `--relays-off` nach jedem Ende, Hardware-Watchdog |
 | Einstellungen | direktes Überschreiben | atomisches Speichern, entprellt |

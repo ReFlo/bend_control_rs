@@ -21,6 +21,13 @@
 //!   [`StartError::StopActive`] without the relays ever switching on. The
 //!   firmware additionally calls [`Controller::remote_stop`] from the EXTI
 //!   interrupt of the first falling edge.
+//! * Start inhibit ([`HostMsg::InhibitStart`]): while set, a remote START
+//!   and [`HostMsg::Start`] are refused with [`StartError::Inhibited`]
+//!   (STOP and a running bend are not affected). After a reset the MCU is
+//!   **inhibited** until the host sends its state in the session start
+//!   sequence (it is not zeroed then anyway, so nothing is lost; but a
+//!   START pressed while the HMI shows a dialog can never slip through
+//!   between an MCU reset and the host noticing it).
 //! * Remote START must be released once and then be active continuously
 //!   for [`START_DEBOUNCE_US`]; it starts with the target stored by
 //!   [`HostMsg::SetTarget`] / [`HostMsg::Start`].
@@ -276,6 +283,7 @@ pub struct Controller {
     params_set: bool,
     length_zeroed: bool,
     target: Option<i64>,
+    start_inhibited: bool,
     link: LinkWatch,
     start: StartDebounce,
     inputs: Inputs,
@@ -287,7 +295,8 @@ pub struct Controller {
 }
 
 impl Controller {
-    /// New controller after reset: relays off, no parameters, not zeroed.
+    /// New controller after reset: relays off, no parameters, not zeroed,
+    /// starts inhibited.
     /// `raw_angle` / `raw_length` are the current hardware counter values.
     pub fn new(raw_angle: u16, raw_length: u16, firmware: (u8, u8, u8)) -> Self {
         Self {
@@ -299,6 +308,7 @@ impl Controller {
             params_set: false,
             length_zeroed: false,
             target: None,
+            start_inhibited: true,
             link: LinkWatch::new(),
             start: StartDebounce::new(),
             inputs: Inputs::default(),
@@ -338,6 +348,11 @@ impl Controller {
     /// Target for the remote start, if one was set.
     pub fn target(&self) -> Option<i64> {
         self.target
+    }
+
+    /// Whether starts are inhibited ([`HostMsg::InhibitStart`]).
+    pub fn start_inhibited(&self) -> bool {
+        self.start_inhibited
     }
 
     /// Whether the host link is up.
@@ -461,6 +476,7 @@ impl Controller {
                     self.events.push(McuMsg::CommandRejected);
                 }
             }
+            HostMsg::InhibitStart { on } => self.start_inhibited = on,
         }
     }
 
@@ -532,6 +548,12 @@ impl Controller {
             // STOP is held: refuse before the relays are ever driven.
             self.events
                 .push(McuMsg::StartRejected(StartError::StopActive));
+            return;
+        }
+        if self.start_inhibited {
+            // Settings page / dialog open on the HMI.
+            self.events
+                .push(McuMsg::StartRejected(StartError::Inhibited));
             return;
         }
         let angle = self.angle();

@@ -540,6 +540,75 @@ fn start_refused_while_remote_stop_is_held() {
 }
 
 #[test]
+fn start_inhibit_refuses_starts_but_never_stop() {
+    let mut r = Rig::virt();
+    r.send(Cmd::ZeroAngle);
+    r.send(Cmd::SetTarget(20 * CPD));
+    r.send(Cmd::InhibitStart(true));
+    r.step();
+    assert!(r.snap().start_inhibited);
+    assert!(
+        !r.events
+            .iter()
+            .any(|e| matches!(e, CtlEvent::CommandRejected(_)))
+    );
+
+    // HMI start: refused with a clear reason, no relay.
+    r.send(Cmd::Start);
+    r.step();
+    assert!(r.has_event(&CtlEvent::StartRejected(StartError::Inhibited)));
+    assert_eq!(r.sim.relays(), Relays::Off);
+
+    // Remote START (held long enough for the re-check): refused as well.
+    r.sim.press_remote_start(Some(2_000));
+    let t0 = r.sim.now_us();
+    while r.sim.now_us() < t0 + 5_000 {
+        r.step();
+        assert_eq!(r.sim.relays(), Relays::Off);
+        assert_eq!(r.snap().phase, PhaseKind::Idle);
+    }
+    let rejected = r
+        .events
+        .iter()
+        .filter(|e| **e == CtlEvent::StartRejected(StartError::Inhibited))
+        .count();
+    assert_eq!(rejected, 2);
+
+    // Cleared: the remote START works again.
+    r.send(Cmd::InhibitStart(false));
+    r.step();
+    assert!(!r.snap().start_inhibited);
+    r.sim.press_remote_start(Some(2_000));
+    assert!(r.run_until(5_000, |s| s.phase == PhaseKind::MovingUp));
+    assert_eq!(r.sim.relays(), Relays::Up);
+
+    // Inhibit during a running bend: the bend keeps running ...
+    r.send(Cmd::InhibitStart(true));
+    for _ in 0..5 {
+        r.step();
+    }
+    assert_eq!(r.snap().phase, PhaseKind::MovingUp);
+    assert_eq!(r.sim.relays(), Relays::Up);
+    // ... and STOP still ends it at once.
+    r.send(Cmd::Stop);
+    r.step();
+    assert_eq!(r.sim.relays(), Relays::Off);
+    assert_eq!(r.finished(), Some(BendResult::Stopped));
+
+    // Remote STOP works while inhibited, too.
+    r.send(Cmd::InhibitStart(false));
+    r.send(Cmd::Start);
+    r.step();
+    assert_eq!(r.snap().phase, PhaseKind::MovingUp);
+    r.send(Cmd::InhibitStart(true));
+    r.step();
+    r.sim.press_remote_stop(Some(1_000));
+    r.step();
+    assert_eq!(r.sim.relays(), Relays::Off);
+    assert_eq!(r.snap().phase, PhaseKind::Idle);
+}
+
+#[test]
 fn start_refused_when_stop_is_stuck_since_power_up() {
     let (io, sim) = SimIo::new(virtual_sim());
     sim.press_remote_stop(None);

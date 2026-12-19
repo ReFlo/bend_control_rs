@@ -83,6 +83,7 @@ impl Controller {
             sim: sim.map(|s| (s, SimPanel::default())),
         };
         c.execute(effects);
+        c.sync_start_inhibit();
         c
     }
 
@@ -124,6 +125,7 @@ impl Controller {
             }
         };
         self.execute(effects);
+        self.sync_start_inhibit();
     }
 
     /// Pulls the latest snapshot and the pending events into the model;
@@ -147,6 +149,8 @@ impl Controller {
         if let Some(p) = &self.persister {
             self.model.set_persist_error(p.status().last_error);
         }
+        // Events and snapshots can open a zeroing dialog by themselves.
+        self.sync_start_inhibit();
         snapshot
     }
 
@@ -182,6 +186,14 @@ impl Controller {
         match &self.persister {
             Some(p) => p.flush(),
             None => Ok(()),
+        }
+    }
+
+    /// Sends the start inhibit if the page state changed it (the single
+    /// place where [`UiModel::sync_start_inhibit`] is applied).
+    fn sync_start_inhibit(&mut self) {
+        if let Some(e) = self.model.sync_start_inhibit() {
+            self.execute(vec![e]);
         }
     }
 
@@ -231,7 +243,11 @@ mod tests {
     fn startup_sends_target() {
         let fake = FakeMachine::new();
         let _c = controller(&fake);
-        assert_eq!(fake.sent(), vec![Cmd::SetTarget(400)]);
+        // Zeroing dialogs open: starts inhibited.
+        assert_eq!(
+            fake.sent(),
+            vec![Cmd::SetTarget(400), Cmd::InhibitStart(true)]
+        );
     }
 
     #[test]
@@ -248,8 +264,10 @@ mod tests {
             fake.sent(),
             vec![
                 Cmd::SetTarget(400),
+                Cmd::InhibitStart(true),
                 Cmd::ZeroAngle,
                 Cmd::ZeroLength,
+                Cmd::InhibitStart(false),
                 Cmd::SetTarget(200),
                 Cmd::Stop,
                 Cmd::Acknowledge,
@@ -291,6 +309,42 @@ mod tests {
         assert_eq!(fake.state().events.len(), 5);
         c.tick();
         assert!(fake.state().events.is_empty());
+    }
+
+    #[test]
+    fn start_inhibit_is_sent_on_every_page_change() {
+        let fake = FakeMachine::new();
+        let mut c = controller(&fake);
+        let inhibits = |fake: &FakeMachine| {
+            fake.sent()
+                .into_iter()
+                .filter_map(|cmd| match cmd {
+                    Cmd::InhibitStart(on) => Some(on),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        c.input(UiInput::InitConfirm);
+        c.input(UiInput::InitConfirm);
+        assert_eq!(inhibits(&fake), [true, false]);
+        for _ in 0..5 {
+            c.input(UiInput::Key(Key::Clear));
+        }
+        c.input(UiInput::ZeroLength);
+        c.input(UiInput::InitConfirm);
+        c.input(UiInput::SettingsDone);
+        assert_eq!(inhibits(&fake), [true, false, true, false]);
+        // A zeroing dialog reopened by a machine event (refresh).
+        fake.push_event(MachineEvent::CommandRejected(Cmd::ZeroLength));
+        c.tick();
+        assert_eq!(inhibits(&fake), [true, false, true, false, true]);
+        c.input(UiInput::InitConfirm);
+        assert_eq!(fake.sent().last(), Some(&Cmd::InhibitStart(false)));
+        // Ticks without a change send nothing.
+        let n = fake.sent().len();
+        c.tick();
+        c.tick();
+        assert_eq!(fake.sent().len(), n);
     }
 
     #[test]

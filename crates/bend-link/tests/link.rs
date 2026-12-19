@@ -584,3 +584,103 @@ fn rejected_session_params_are_sent_again() {
     );
     link.shutdown();
 }
+
+#[test]
+fn start_inhibit_is_sent_at_session_start_on_change_and_on_reconnect() {
+    let mut r = rig(FakeConfig::default(), link_config());
+    up(&mut r);
+    // Session start: Hello, SetParams, then the (cleared) inhibit.
+    assert!(wait_until(SOON, || r
+        .fake
+        .log()
+        .contains(&HostMsg::InhibitStart { on: false })));
+    assert!(!r.fake.view().start_inhibited);
+    let log = r.fake.log();
+    let params = log.iter().position(|m| matches!(m, HostMsg::SetParams(_)));
+    let inhibit = log
+        .iter()
+        .position(|m| *m == HostMsg::InhibitStart { on: false });
+    assert!(params < inhibit, "{log:?}");
+    assert!(!r.link.snapshot().start_inhibited);
+
+    // Every change goes out; a start is then refused by the MCU.
+    prepare(&mut r, 400);
+    r.link.send(Cmd::InhibitStart(true));
+    assert!(wait_until(SOON, || r.fake.view().start_inhibited));
+    assert!(r.link.snapshot().start_inhibited);
+    r.link.send(Cmd::Start);
+    let e = r.events.wait_for(&r.link, SOON, |e| {
+        matches!(
+            e,
+            MachineEvent::StartRejected(_) | MachineEvent::Finished(_)
+        )
+    });
+    assert_eq!(e, Some(MachineEvent::StartRejected(StartError::Inhibited)));
+    // STOP is still sent and handled while inhibited.
+    let stops = r.fake.view().stops;
+    r.link.send(Cmd::Stop);
+    assert!(wait_until(SOON, || r.fake.view().stops > stops));
+
+    // Changed while the link is down: kept and sent on the next session.
+    r.ctl.break_link();
+    let e = r
+        .events
+        .wait_for(&r.link, SOON, |e| *e == MachineEvent::LinkDown);
+    assert_eq!(e, Some(MachineEvent::LinkDown));
+    r.link.send(Cmd::InhibitStart(false));
+    r.link.send(Cmd::InhibitStart(true));
+    let (fake2, _ctl2) = attach(&r.feed, FakeConfig::default());
+    up(&mut r);
+    let all = r.events.history(&r.link);
+    assert!(
+        !all.iter()
+            .any(|e| matches!(e, MachineEvent::CommandRejected(Cmd::InhibitStart(_)))),
+        "{all:?}"
+    );
+    assert!(wait_until(SOON, || fake2
+        .log()
+        .contains(&HostMsg::InhibitStart { on: true })));
+    assert!(fake2.view().start_inhibited);
+    assert!(
+        !fake2.log().contains(&HostMsg::InhibitStart { on: false }),
+        "{:?}",
+        fake2.log()
+    );
+    assert!(r.link.snapshot().start_inhibited);
+}
+
+#[test]
+fn start_inhibit_is_sent_again_after_an_mcu_restart() {
+    let mut r = rig(FakeConfig::default(), link_config());
+    up(&mut r);
+    prepare(&mut r, 400);
+    assert!(wait_until(SOON, || r
+        .fake
+        .log()
+        .contains(&HostMsg::InhibitStart { on: false })));
+    thread::sleep(Duration::from_millis(200));
+    // The MCU comes back inhibited; the host must clear it again.
+    r.fake.restart();
+    let e = r
+        .events
+        .wait_for(&r.link, SOON, |e| is_diag(e, "neu gestartet"));
+    assert!(e.is_some(), "{:?}", r.events.seen);
+    assert!(wait_until(SOON, || r
+        .fake
+        .log()
+        .iter()
+        .filter(|m| **m == HostMsg::InhibitStart { on: false })
+        .count()
+        >= 2));
+    assert!(wait_until(SOON, || !r.fake.view().start_inhibited));
+    r.link.send(Cmd::ZeroAngle);
+    assert!(wait_snapshot(&r.link, SOON, |s| s.angle_zeroed));
+    r.link.send(Cmd::Start);
+    let e = r.events.wait_for(&r.link, SOON, |e| {
+        matches!(
+            e,
+            MachineEvent::Finished(_) | MachineEvent::StartRejected(_)
+        )
+    });
+    assert_eq!(e, Some(MachineEvent::Finished(BendResult::Done)));
+}

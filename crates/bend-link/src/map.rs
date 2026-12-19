@@ -23,11 +23,13 @@ pub fn host_msg(cmd: Cmd, target: Option<i64>) -> Option<HostMsg> {
         Cmd::ZeroAngle => HostMsg::ZeroAngle,
         Cmd::ZeroLength => HostMsg::ZeroLength,
         Cmd::Acknowledge => HostMsg::Acknowledge,
+        Cmd::InhibitStart(on) => HostMsg::InhibitStart { on },
     })
 }
 
 /// Copies the MCU state of `st` into `snap`. Host-side fields (`target`,
-/// `link_ok`, `max_latency_us`, `firmware`, `seq`) are left alone; the
+/// `start_inhibited`, `link_ok`, `max_latency_us`, `firmware`, `seq`) are
+/// left alone; the
 /// MCU counts in hardware, so no edges are ever lost (`lost_edges_* = 0`).
 pub fn apply_status(snap: &mut Snapshot, st: &Status) {
     snap.backend = Some(Backend::Mcu);
@@ -101,6 +103,14 @@ mod tests {
         assert_eq!(host_msg(Cmd::ZeroAngle, t), Some(HostMsg::ZeroAngle));
         assert_eq!(host_msg(Cmd::ZeroLength, t), Some(HostMsg::ZeroLength));
         assert_eq!(host_msg(Cmd::Acknowledge, t), Some(HostMsg::Acknowledge));
+        assert_eq!(
+            host_msg(Cmd::InhibitStart(true), None),
+            Some(HostMsg::InhibitStart { on: true })
+        );
+        assert_eq!(
+            host_msg(Cmd::InhibitStart(false), t),
+            Some(HostMsg::InhibitStart { on: false })
+        );
     }
 
     #[test]
@@ -123,6 +133,7 @@ mod tests {
         };
         let mut snap = Snapshot {
             target: 99,
+            start_inhibited: true,
             link_ok: true,
             max_latency_us: 5000,
             lost_edges_angle: 3,
@@ -141,6 +152,7 @@ mod tests {
         assert_eq!(snap.lost_edges_angle, 0);
         // Host-side fields untouched.
         assert_eq!(snap.target, 99);
+        assert!(snap.start_inhibited);
         assert!(snap.link_ok);
         assert_eq!(snap.max_latency_us, 5000);
     }

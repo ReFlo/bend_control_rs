@@ -19,7 +19,12 @@
 //! * Five `C` in a row open the settings page.
 //! * The four stop buttons select `offset_0..3`; the selection is stored
 //!   as `stop_offset` (1..4).
-//! * Length changes below 0.1 mm are not redrawn.
+//! * The length and angle fields always show the current value rounded to
+//!   0.1; the GUI redraws a field only when its text changes (see
+//!   `ui::apply_view`), so noise below the display resolution causes no
+//!   redraw. (Python skipped length changes below 0.1 mm relative to the
+//!   last *displayed* value, which could leave e.g. `99.9` on screen after
+//!   a slow approach to 100.0 mm.)
 //! * Negative angles are shown as `0.0°`.
 //! * At start-up the zeroing dialogs ask for the beam and then the stop
 //!   zero position.
@@ -27,6 +32,15 @@
 //!   dialog opens again by itself when a zeroing command is rejected (e.g.
 //!   `mcu` link not up yet), when a start is rejected as not zeroed, and
 //!   when the machine loses the zero (lost encoder edges, MCU restart).
+//! * New: start inhibit. While the settings page or a zeroing dialog is
+//!   open, the machine refuses every start, also the hard-wired remote
+//!   START ([`Cmd::InhibitStart`]). The state is derived from the page in
+//!   one place ([`UiModel::start_inhibited`]) and sent whenever it changes
+//!   ([`UiModel::sync_start_inhibit`], called by the controller after
+//!   every input and refresh). STOP is never affected; opening the
+//!   settings page during a bend is allowed (the bend keeps running, the
+//!   Stop button stays on top of every page), zeroing is refused by the
+//!   machine while a bend runs.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -35,7 +49,7 @@ use bend_api::{Backend, BendResult, Cmd, MachineEvent, PhaseKind, Relays, Snapsh
 use bend_config::Update;
 use bend_core::keypad::{EditTarget, Key, KeypadAction, KeypadModel, compute_stop_offset};
 use bend_core::settings::stop_offset_for;
-use bend_core::units::{AngleText, LengthText, SetAngleText, length_changed};
+use bend_core::units::{AngleText, LengthText, SetAngleText};
 use bend_core::{MachineParams, Settings};
 
 /// Text of the zeroing dialog for the beam (from `gui.py`).
@@ -185,8 +199,8 @@ pub struct UiModel {
     set_angle: f64,
     stop_index: u8,
     stop_offset: f64,
-    /// Displayed length in mm (`None` = take the next value).
-    length_mm: Option<f64>,
+    /// Current length from the encoder in mm (shown rounded to 0.1 mm).
+    length_mm: f64,
     angle_deg: f64,
     page: Page,
     init: Option<InitStep>,
@@ -197,14 +211,18 @@ pub struct UiModel {
     quit: bool,
     /// The backend reported [`MachineEvent::ShutdownRequested`].
     shutdown_requested: bool,
+    /// Start inhibit last sent to the machine (`None` = not sent yet, or
+    /// the command was rejected and must be sent again).
+    inhibit_sent: Option<bool>,
 }
 
 impl UiModel {
     /// Model for loaded `settings` on `backend`. With `zero_dialogs` the
     /// start-up zeroing dialogs are shown (beam, then stop).
     ///
-    /// Returns the effects of the start-up: the stored target angle is sent
-    /// to the machine.
+    /// Returns the effects of the start-up: the stored target angle and the
+    /// start inhibit (set while the zeroing dialogs are open) are sent to
+    /// the machine.
     pub fn create(
         settings: Settings,
         backend: Backend,
@@ -216,14 +234,14 @@ impl UiModel {
         } else {
             1
         };
-        let model = UiModel {
+        let mut model = UiModel {
             keypad: KeypadModel::new(settings.max_angle),
             typing: false,
             angle_error: false,
             set_angle: settings.set_angle,
             stop_index,
             stop_offset: settings.stop_offset(),
-            length_mm: None,
+            length_mm: 0.0,
             angle_deg: 0.0,
             page: Page::Main,
             init: zero_dialogs.then_some(InitStep::Angle { then_length: true }),
@@ -233,13 +251,15 @@ impl UiModel {
             persist_error: None,
             quit: false,
             shutdown_requested: false,
+            inhibit_sent: None,
             params,
             backend,
             settings,
         };
-        let effects = vec![Effect::Cmd(Cmd::SetTarget(
+        let mut effects = vec![Effect::Cmd(Cmd::SetTarget(
             model.params.angle_counts(model.set_angle),
         ))];
+        effects.extend(model.sync_start_inhibit());
         (model, effects)
     }
 
@@ -263,9 +283,9 @@ impl UiModel {
         self.stop_index
     }
 
-    /// Displayed length from the encoder in mm (without offset).
+    /// Current length from the encoder in mm (without offset).
     pub fn length_mm(&self) -> f64 {
-        self.length_mm.unwrap_or(0.0)
+        self.length_mm
     }
 
     /// Field the keypad edits.
@@ -281,6 +301,25 @@ impl UiModel {
     /// Open zeroing dialog.
     pub fn init_step(&self) -> Option<InitStep> {
         self.init
+    }
+
+    /// Starts must be inhibited: the settings page or a zeroing dialog is
+    /// open. The only place that decides it; every page transition
+    /// (including a zeroing dialog that reopens by itself) is covered.
+    pub fn start_inhibited(&self) -> bool {
+        self.page != Page::Main || self.init.is_some()
+    }
+
+    /// The [`Cmd::InhibitStart`] to send if [`Self::start_inhibited`]
+    /// differs from what the machine was told last (`None` otherwise).
+    /// Called after every input, event and snapshot.
+    pub fn sync_start_inhibit(&mut self) -> Option<Effect> {
+        let want = self.start_inhibited();
+        if self.inhibit_sent == Some(want) {
+            return None;
+        }
+        self.inhibit_sent = Some(want);
+        Some(Effect::Cmd(Cmd::InhibitStart(want)))
     }
 
     /// Latest snapshot.
@@ -448,8 +487,6 @@ impl UiModel {
             }
             Some(InitStep::Length) => {
                 self.init = None;
-                // Show the new length at once, even if it moved < 0.1 mm.
-                self.length_mm = None;
                 vec![Effect::Cmd(Cmd::ZeroLength)]
             }
         }
@@ -466,11 +503,10 @@ impl UiModel {
         let length_lost = self.snapshot.length_zeroed && !snapshot.length_zeroed;
         self.reopen_zeroing(angle_lost, length_lost);
         self.snapshot = *snapshot;
+        // Always the current values: the texts (0.1 resolution) change
+        // only when the rounded value does, and only then the GUI redraws.
         self.angle_deg = self.params.angle_deg(snapshot.angle);
-        let length = self.params.length_mm(snapshot.length);
-        if self.length_mm.is_none_or(|old| length_changed(old, length)) {
-            self.length_mm = Some(length);
-        }
+        self.length_mm = self.params.length_mm(snapshot.length);
     }
 
     /// An event from the machine.
@@ -500,6 +536,8 @@ impl UiModel {
                 match cmd {
                     Cmd::ZeroAngle => self.reopen_zeroing(true, false),
                     Cmd::ZeroLength => self.reopen_zeroing(false, true),
+                    // Not taken (e.g. command ring full): send it again.
+                    Cmd::InhibitStart(_) => self.inhibit_sent = None,
                     _ => {}
                 }
             }
@@ -590,7 +628,7 @@ impl UiModel {
     // ---- view -------------------------------------------------------
 
     fn start_enabled(&self) -> bool {
-        !self.snapshot.phase.is_active() && self.snapshot.link_ok && self.init.is_none()
+        !self.snapshot.phase.is_active() && self.snapshot.link_ok && !self.start_inhibited()
     }
 
     fn stop_enabled(&self) -> bool {
@@ -682,6 +720,7 @@ impl UiModel {
             on_off(s.remote_start),
             on_off(s.remote_stop)
         );
+        let _ = writeln!(t, "Start-Sperre: {}", on_off(s.start_inhibited));
         let _ = writeln!(t, "Relais: {}", relays_name(s.relays));
         let _ = writeln!(t, "Phase: {}", phase_name(s.phase));
         if let Some(f) = s.fault {
@@ -758,6 +797,8 @@ pub fn cmd_name(cmd: &Cmd) -> &'static str {
         Cmd::ZeroAngle => "Winkel nullen",
         Cmd::ZeroLength => "Anschlag nullen",
         Cmd::Acknowledge => "Quittieren",
+        Cmd::InhibitStart(true) => "Start sperren",
+        Cmd::InhibitStart(false) => "Start freigeben",
     }
 }
 
@@ -852,8 +893,14 @@ mod tests {
         assert!(!v.enter_enabled);
         assert_eq!(v.page, Page::Main);
         assert_eq!(v.init_text, None);
-        // 55.9° * 10 * 4 = 2236 counts
-        assert_eq!(effects, vec![Effect::Cmd(Cmd::SetTarget(2236))]);
+        // 55.9° * 10 * 4 = 2236 counts; main page: starts allowed
+        assert_eq!(
+            effects,
+            vec![
+                Effect::Cmd(Cmd::SetTarget(2236)),
+                Effect::Cmd(Cmd::InhibitStart(false)),
+            ]
+        );
     }
 
     #[test]
@@ -994,13 +1041,48 @@ mod tests {
     }
 
     #[test]
-    fn small_length_jitter_ignored() {
+    fn slow_approach_ends_on_the_rounded_current_value() {
+        // Small steps towards 100 mm, as a slowly moving stop is read
+        // between event batches. Python's 0.1 mm filter (relative to the
+        // last displayed value) kept 99.94 here and showed "167.9".
         let mut m = model();
+        for mm in [99.5, 99.8, 99.9375] {
+            snap_length(&mut m, mm);
+        }
+        assert_eq!(m.anschlag_text(), "167.9");
         snap_length(&mut m, 100.0);
-        snap_length(&mut m, 100.05);
-        assert!((m.length_mm() - 100.0).abs() < 1e-9);
-        snap_length(&mut m, 100.1);
-        assert!((m.length_mm() - 100.1).abs() < 1e-9);
+        assert_eq!(m.anschlag_text(), "168.0");
+        assert_eq!(m.length_mm(), 100.0);
+        // Sub-resolution noise does not change the text (no redraw).
+        snap_length(&mut m, 100.0125);
+        assert_eq!(m.anschlag_text(), "168.0");
+        snap_length(&mut m, 99.9875);
+        assert_eq!(m.anschlag_text(), "168.0");
+        snap_length(&mut m, 100.0);
+        // A manual position is relative to the exact current length.
+        m.select_edit(EditTarget::StopPosition);
+        keys(&mut m, &["5", "0", "0", "Enter"]);
+        assert!((m.stop_offset() - 400.0).abs() < 1e-9);
+        assert_eq!(m.anschlag_text(), "500.0");
+    }
+
+    #[test]
+    fn angle_display_follows_the_rounded_current_value() {
+        let mut m = model();
+        let snap = |m: &mut UiModel, counts: i64| {
+            let s = Snapshot {
+                angle: counts,
+                ..*m.snapshot()
+            };
+            m.apply_snapshot(&s);
+        };
+        // 40 counts per degree: approaching 90° in single counts.
+        snap(&mut m, 3597); // 89.925°
+        assert_eq!(m.ist_text(), "89.9°");
+        snap(&mut m, 3599); // 89.975°
+        assert_eq!(m.ist_text(), "90.0°");
+        snap(&mut m, 3600);
+        assert_eq!(m.ist_text(), "90.0°");
     }
 
     #[test]
@@ -1291,6 +1373,7 @@ mod tests {
             lost_edges_length: 7,
             max_latency_us: 250,
             remote_stop: true,
+            start_inhibited: true,
             relays: Relays::Down,
             phase: PhaseKind::MovingDown,
             ..Snapshot::default()
@@ -1303,6 +1386,7 @@ mod tests {
             "Verlorene Flanken: Winkel 3, Länge 7",
             "Max. Latenz: 250 µs",
             "Fern-START: aus  Fern-STOP: aktiv",
+            "Start-Sperre: aktiv",
             "Relais: AB",
             "Phase: fährt zurück",
             "Meldung 10",
@@ -1349,16 +1433,75 @@ mod tests {
     }
 
     #[test]
-    fn zero_length_redraws_small_changes() {
+    fn zero_length_shows_zero_at_once() {
         let (mut m, _) = UiModel::create(settings(), Backend::Sim, true);
-        snap_length(&mut m, 0.05);
-        assert!((m.length_mm() - 0.05).abs() < 1e-9);
-        snap_length(&mut m, 0.0);
-        assert!((m.length_mm() - 0.05).abs() < 1e-9, "jitter filter");
+        snap_length(&mut m, 0.0375);
+        assert!((m.length_mm() - 0.0375).abs() < 1e-9);
         m.init_confirm();
         m.init_confirm();
         snap_length(&mut m, 0.0);
         assert_eq!(m.length_mm(), 0.0);
+        assert_eq!(m.anschlag_text(), "68.0");
+    }
+
+    #[test]
+    fn start_inhibit_follows_the_page() {
+        let inhibit = |on| Some(Effect::Cmd(Cmd::InhibitStart(on)));
+        // Start-up with the zeroing dialogs: inhibited from the start.
+        let (mut m, effects) = UiModel::create(settings(), Backend::Sim, true);
+        assert_eq!(effects.last(), inhibit(true).as_ref());
+        assert!(m.start_inhibited());
+        assert_eq!(m.sync_start_inhibit(), None, "sent only on change");
+        m.init_confirm();
+        assert_eq!(m.sync_start_inhibit(), None, "stop dialog still open");
+        m.init_confirm();
+        assert_eq!(m.sync_start_inhibit(), inhibit(false));
+        assert_eq!(m.sync_start_inhibit(), None);
+
+        m.apply_snapshot(&zeroed_idle());
+        assert!(m.view().start_enabled);
+        // Settings page: inhibited, Start disabled; Stop still works.
+        keys(&mut m, &["C"; 5]);
+        assert_eq!(m.sync_start_inhibit(), inhibit(true));
+        assert!(!m.view().start_enabled);
+        assert!(m.start().is_empty());
+        assert_eq!(m.stop(), vec![Effect::Cmd(Cmd::Stop)]);
+        // Zeroing dialog on the settings page: stays inhibited.
+        m.open_zero_angle();
+        assert_eq!(m.sync_start_inhibit(), None);
+        m.init_confirm();
+        assert_eq!(m.sync_start_inhibit(), None, "still on the settings page");
+        m.settings_done();
+        assert_eq!(m.sync_start_inhibit(), inhibit(false));
+        assert!(m.view().start_enabled);
+
+        // A zeroing dialog that opens by itself (lost zero) inhibits, too.
+        m.apply_snapshot(&Snapshot {
+            angle_zeroed: false,
+            ..zeroed_idle()
+        });
+        assert!(m.init_step().is_some());
+        assert_eq!(m.sync_start_inhibit(), inhibit(true));
+        m.init_confirm();
+        assert_eq!(m.sync_start_inhibit(), inhibit(false));
+        // ... as does a rejected start that reopens it.
+        m.apply_event(MachineEvent::StartRejected(StartError::NotZeroed));
+        assert_eq!(m.sync_start_inhibit(), inhibit(true));
+        m.init_confirm();
+        assert_eq!(m.sync_start_inhibit(), inhibit(false));
+
+        // A rejected inhibit command is sent again.
+        m.apply_event(MachineEvent::CommandRejected(Cmd::InhibitStart(false)));
+        assert_eq!(m.sync_start_inhibit(), inhibit(false));
+        assert_eq!(m.sync_start_inhibit(), None);
+
+        // The machine's rejection is shown with its reason.
+        m.apply_event(MachineEvent::StartRejected(StartError::Inhibited));
+        assert_eq!(
+            m.view().banner_text,
+            "Start abgelehnt: Einstellungen oder Dialog geöffnet"
+        );
+        assert_eq!(m.init_step(), None);
     }
 
     #[test]
@@ -1375,6 +1518,8 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(cmd_name(&Cmd::Start), "Start");
+        assert_eq!(cmd_name(&Cmd::InhibitStart(true)), "Start sperren");
+        assert_eq!(cmd_name(&Cmd::InhibitStart(false)), "Start freigeben");
         assert_eq!(backend_name(Backend::Sim), "sim (Simulator)");
         assert_eq!(Page::Settings.code(), 1);
         assert_eq!(BannerKind::Error.code(), 3);

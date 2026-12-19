@@ -7,6 +7,14 @@
 //! so the internal counts per unit are `divisor * EDGES_PER_CYCLE`. The
 //! existing calibration therefore stays valid while the resolution rises
 //! four-fold.
+//!
+//! The display texts ([`AngleText`], [`LengthText`]) have a resolution of
+//! 0.1. The HMI always formats the *current* value and redraws a field only
+//! when its text changes, so sub-resolution noise causes no redraw and the
+//! display always ends on the correctly rounded current value. (The Python
+//! version instead skipped length changes below 0.1 mm relative to the last
+//! *displayed* value; after a slow approach in small steps that could leave
+//! e.g. `99.9` on screen while the stop stood at 100.0 mm.)
 
 use core::fmt::{self, Write as _};
 
@@ -16,8 +24,6 @@ pub const DEFAULT_ANGLE_DIVISOR: f64 = 10.0;
 pub const DEFAULT_LENGTH_DIVISOR: f64 = 20.0;
 /// Quadrature edges per x1 count: all backends decode x4.
 pub const EDGES_PER_CYCLE: f64 = 4.0;
-/// Length changes below this many millimetres are not redrawn.
-pub const LENGTH_DISPLAY_THRESHOLD: f64 = 0.1;
 
 /// Error for a divisor that cannot be used for scaling.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,16 +72,6 @@ pub(crate) fn round_half_away(x: f64) -> i64 {
     } else {
         (x - 0.5) as i64
     }
-}
-
-/// True if the length moved far enough to be worth redrawing.
-///
-/// The small epsilon keeps e.g. 10.0 -> 10.1 (0.0999999... in floating
-/// point) from being treated as "no change".
-pub fn length_changed(old: f64, new: f64) -> bool {
-    let d = new - old;
-    let d = if d < 0.0 { -d } else { d };
-    d >= LENGTH_DISPLAY_THRESHOLD - 1e-9
 }
 
 /// Angle text for the "Ist" field: one decimal and a degree sign; negative
@@ -209,10 +205,22 @@ mod tests {
     }
 
     #[test]
-    fn length_changed_threshold() {
-        assert!(!length_changed(10.0, 10.05));
-        assert!(length_changed(10.0, 10.1));
-        assert!(length_changed(10.0, 9.8));
+    fn length_text_of_a_slow_approach_ends_on_the_final_value() {
+        // Stop approaching 100 mm in 1/80 mm steps (x4 counts, divisor 20):
+        // the text always shows the current value rounded to 0.1 mm.
+        let text = |counts: i64| {
+            LengthText {
+                length: counts_to_units(counts, 20.0).unwrap(),
+                stop_offset: 68.0,
+            }
+            .to_string()
+        };
+        assert_eq!(text(7995), "167.9"); // 99.9375 mm
+        assert_eq!(text(7997), "168.0"); // 99.9625 mm
+        assert_eq!(text(8000), "168.0"); // 100.0 mm
+        assert_eq!(text(8005), "168.1"); // 100.0625 mm
+        // Same text = nothing to redraw (no flicker from noise).
+        assert_eq!(text(7999), text(8001));
     }
 
     #[test]

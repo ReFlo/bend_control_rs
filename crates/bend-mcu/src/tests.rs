@@ -88,9 +88,12 @@ impl Rig {
         self.raw_length = (i64::from(self.raw_length) + delta).rem_euclid(65_536) as u16;
     }
 
+    /// Session start as the host does it: parameters, zeroing, start
+    /// inhibit cleared (the operator is on the main page).
     fn ready(&mut self) {
         self.msg(HostMsg::SetParams(link_params()));
         self.msg(HostMsg::ZeroAngle);
+        self.msg(HostMsg::InhibitStart { on: false });
         self.tick();
         assert!(self.events().is_empty());
     }
@@ -245,9 +248,11 @@ fn start_refused_without_params_or_zeroing() {
     assert_eq!(r.events(), [McuMsg::StartRejected(StartError::NotZeroed)]);
     assert_eq!(r.tick(), Relays::Off);
 
-    // Parameters, but not zeroed.
+    // Parameters, but not zeroed (inhibit cleared, so the zeroing is
+    // what refuses the start).
     let mut r = Rig::new();
     r.msg(HostMsg::SetParams(link_params()));
+    r.msg(HostMsg::InhibitStart { on: false });
     r.msg(HostMsg::Start { target: 1000 });
     assert_eq!(r.events(), [McuMsg::StartRejected(StartError::NotZeroed)]);
     assert_eq!(r.tick(), Relays::Off);
@@ -608,6 +613,7 @@ fn frames_from_the_wire_are_dispatched() {
     for m in [
         HostMsg::SetParams(link_params()),
         HostMsg::ZeroAngle,
+        HostMsg::InhibitStart { on: false },
         HostMsg::Start { target: 1200 },
     ] {
         wire.extend_from_slice(encode(&m, &mut out).unwrap());
@@ -634,4 +640,58 @@ fn time_never_runs_backwards() {
     let t = r.now;
     r.c.on_frame(Ok(HostMsg::Heartbeat { seq: 1 }), 0);
     assert_eq!(r.c.status(0).uptime_us, t);
+}
+
+#[test]
+fn starts_inhibited_after_reset_until_the_host_clears_it() {
+    let mut r = Rig::new();
+    assert!(r.c.start_inhibited());
+    r.msg(HostMsg::SetParams(link_params()));
+    r.msg(HostMsg::ZeroAngle);
+    r.msg(HostMsg::Start { target: 1000 });
+    assert_eq!(r.events(), [McuMsg::StartRejected(StartError::Inhibited)]);
+    assert_eq!(r.tick(), Relays::Off);
+    r.msg(HostMsg::InhibitStart { on: false });
+    assert!(!r.c.start_inhibited());
+    assert_eq!(r.msg(HostMsg::Start { target: 1000 }), Relays::Up);
+    assert!(r.events().is_empty());
+}
+
+#[test]
+fn inhibit_refuses_remote_and_host_start_but_never_stop() {
+    let mut r = Rig::new();
+    r.ready();
+    r.msg(HostMsg::SetTarget { target: 1500 });
+    r.msg(HostMsg::InhibitStart { on: true });
+    r.ticks(5); // input released
+    // Remote START: refused once per press, no relay.
+    r.inputs.remote_start = true;
+    assert_eq!(r.ticks(10), Relays::Off);
+    assert_eq!(r.events(), [McuMsg::StartRejected(StartError::Inhibited)]);
+    r.inputs.remote_start = false;
+    r.ticks(2);
+    // Host start: refused, too.
+    assert_eq!(r.msg(HostMsg::Start { target: 1500 }), Relays::Off);
+    assert_eq!(r.events(), [McuMsg::StartRejected(StartError::Inhibited)]);
+
+    // Cleared: the next press starts.
+    r.msg(HostMsg::InhibitStart { on: false });
+    r.inputs.remote_start = true;
+    assert_eq!(r.ticks(5), Relays::Up);
+    r.inputs.remote_start = false;
+    assert!(r.events().is_empty());
+
+    // Inhibit while running: the bend continues, host STOP ends it.
+    r.msg(HostMsg::InhibitStart { on: true });
+    r.drive(5);
+    assert_eq!(r.c.relays(), Relays::Up);
+    assert_eq!(r.msg(HostMsg::Stop), Relays::Off);
+    assert_eq!(r.events(), [McuMsg::Finished(BendResult::Stopped)]);
+
+    // Remote STOP while inhibited, too.
+    r.msg(HostMsg::InhibitStart { on: false });
+    assert_eq!(r.msg(HostMsg::Start { target: 1500 }), Relays::Up);
+    r.msg(HostMsg::InhibitStart { on: true });
+    assert_eq!(r.c.remote_stop(), Relays::Off);
+    assert_eq!(r.events(), [McuMsg::Finished(BendResult::Stopped)]);
 }

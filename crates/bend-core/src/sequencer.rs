@@ -133,6 +133,12 @@ pub enum StartError {
     /// Appended last so the wire encoding of the other variants is
     /// unchanged.
     StopActive,
+    /// Starts are inhibited because the operator has the settings page, a
+    /// zeroing dialog or a fault page open on the HMI (see
+    /// `bend_api::Cmd::InhibitStart`). Reported by the runtimes, not by
+    /// [`BendSequencer::start`]. Never affects STOP or a running bend.
+    /// Appended last (wire encoding).
+    Inhibited,
 }
 
 impl fmt::Display for StartError {
@@ -144,6 +150,7 @@ impl fmt::Display for StartError {
             StartError::TargetOutOfRange => f.write_str("Sollwinkel außerhalb des Bereichs"),
             StartError::AngleImplausible => f.write_str("Istwinkel unplausibel"),
             StartError::StopActive => f.write_str("STOPP ist gedrückt"),
+            StartError::Inhibited => f.write_str("Einstellungen oder Dialog geöffnet"),
         }
     }
 }

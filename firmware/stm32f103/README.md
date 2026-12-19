@@ -15,7 +15,8 @@ Verbindung (`bend-proto`).
 
 | Thema | Verhalten |
 |---|---|
-| Nach Reset | Relais aus, keine Parameter, Winkel **nicht genullt**. Start wird abgelehnt, bis der Pi `SetParams` geschickt **und** den Winkel genullt hat. |
+| Nach Reset | Relais aus, keine Parameter, Winkel **nicht genullt**, Start **gesperrt**. Start wird abgelehnt, bis der Pi `SetParams` geschickt **und** den Winkel genullt hat. |
+| Start-Sperre (`InhibitStart`) | Der Pi sendet sie beim Verbindungsaufbau (nach `Hello` mit `SetParams`/`SetTarget`), bei jeder Änderung und nach einem erkannten Neustart des STM32: gesetzt, solange auf der Oberfläche die Einstellungsseite oder ein Nullstellungs-Dialog offen ist. Solange sie gesetzt ist, werden Fern-START und `Start` mit „Einstellungen oder Dialog geöffnet“ (`StartError::Inhibited`) abgelehnt. Nach einem Reset ist sie gesetzt, bis der Pi seinen Zustand schickt. Wirkt **nie** auf STOPP und beendet keine laufende Biegung. |
 | Parameter (`SetParams`) | Abgelehnt (`CommandRejected`) während einer Biegung und wenn die Totzeit vor einem Richtungswechsel unter 50 ms liegt (`reverse_deadtime_us` < `MIN_REVERSE_DEADTIME_US`); die bisherigen Parameter bleiben dann gültig. |
 | Steuertakt | TIM2-Interrupt mit 10 kHz (Priorität 1): Zähler lesen, 16 → 64 bit erweitern, Ablaufsteuerung, Relais schreiben. |
 | Fern-STOPP (PB14) | Erste fallende Flanke → EXTI-Interrupt (höchste Priorität) schaltet die Relais **sofort** per Registerzugriff ab. Solange der Eingang aktiv ist, wird jede laufende Biegung gestoppt; ein Start in dieser Zeit wird mit „STOPP ist gedrückt“ abgelehnt, ohne dass ein Relais anzieht. |
@@ -24,6 +25,7 @@ Verbindung (`bend-proto`).
 | Watchdog | IWDG ≈ 100 ms, wird nur aus der Hauptschleife gefüttert und nur, wenn der 10-kHz-Takt läuft. Nach einem Watchdog-Reset meldet die Firmware den Fehler „Watchdog ausgelöst“. |
 | Panic | Interrupts aus, Relais aus (direkter Registerzugriff), warten auf den Watchdog-Reset. |
 | HardFault / unbehandelter Interrupt | Relais sofort aus (direkter Registerzugriff), beim Default-Handler zusätzlich Interrupts aus; warten auf den Watchdog-Reset. |
+| Protokollversion | 3 (`bend_proto::PROTO_VERSION`; 3 = Start-Sperre). Der Pi verbindet sich nur mit gleicher Version – Firmware und Oberfläche immer zusammen aktualisieren. |
 | Status | Alle 5 ms ein Statustelegramm (Winkel, Länge, Relais, Phase, Fehler, Eingänge, Empfangsfehler); Ereignisse (`Finished`, `StartRejected`, `CommandRejected`, `Hello`) direkt davor. |
 
 Die gesamte Entscheidungslogik steckt in der Bibliothek

@@ -19,7 +19,9 @@
 //! 1. The host sends [`HostMsg::Hello`]; the MCU answers with
 //!    [`McuMsg::Hello`]. Both sides compare [`PROTO_VERSION`].
 //! 2. The host sends [`HostMsg::SetParams`] (machine parameters in counts;
-//!    the MCU stores nothing permanently).
+//!    the MCU stores nothing permanently), the stored target
+//!    ([`HostMsg::SetTarget`]) and its start inhibit
+//!    ([`HostMsg::InhibitStart`]; the MCU starts inhibited after a reset).
 //! 3. The host sends [`HostMsg::Heartbeat`] every [`HEARTBEAT_PERIOD_MS`].
 //!    If the MCU sees no valid frame for [`LINK_TIMEOUT_MS`], it switches
 //!    the relays off and latches [`BendResult::LinkLost`].
@@ -40,8 +42,9 @@ pub mod crc;
 ///
 /// History: 1 = first version; 2 = [`StartError::StopActive`] (start
 /// refused while the remote STOP is held; before, such a start was
-/// reported as `Finished(Stopped)`).
-pub const PROTO_VERSION: u16 = 2;
+/// reported as `Finished(Stopped)`); 3 = [`HostMsg::InhibitStart`] and
+/// [`StartError::Inhibited`].
+pub const PROTO_VERSION: u16 = 3;
 /// Host heartbeat period.
 pub const HEARTBEAT_PERIOD_MS: u32 = 50;
 /// MCU stops the machine after this long without a valid host frame.
@@ -101,6 +104,15 @@ pub enum HostMsg {
     ZeroLength,
     /// Clear a latched fault.
     Acknowledge,
+    /// Start inhibit (operator in the settings page or a dialog): while
+    /// `on`, [`HostMsg::Start`] and the remote START are refused with
+    /// [`StartError::Inhibited`]. Never affects STOP or a running bend.
+    /// Sent at session start, on every change and after an MCU restart.
+    /// Appended last: postcard encodes the variant index.
+    InhibitStart {
+        /// Inhibit starts.
+        on: bool,
+    },
 }
 
 /// Messages from the MCU to the Raspberry Pi.
@@ -336,6 +348,8 @@ mod tests {
             HostMsg::ZeroAngle,
             HostMsg::ZeroLength,
             HostMsg::Acknowledge,
+            HostMsg::InhibitStart { on: true },
+            HostMsg::InhibitStart { on: false },
         ] {
             roundtrip(m);
         }
@@ -348,6 +362,7 @@ mod tests {
             McuMsg::Finished(BendResult::Done),
             McuMsg::StartRejected(StartError::Faulted(BendResult::LinkLost)),
             McuMsg::StartRejected(StartError::StopActive),
+            McuMsg::StartRejected(StartError::Inhibited),
             McuMsg::CommandRejected,
         ] {
             roundtrip(m);
@@ -364,9 +379,28 @@ mod tests {
             (StartError::TargetOutOfRange, 3),
             (StartError::AngleImplausible, 4),
             (StartError::StopActive, 5),
+            (StartError::Inhibited, 6),
         ] {
             assert_eq!(postcard::to_slice(&e, &mut buf).unwrap(), [idx], "{e:?}");
         }
+    }
+
+    #[test]
+    fn host_msg_variants_keep_their_wire_index() {
+        // New variants are only ever appended.
+        let mut buf = [0u8; 8];
+        for (m, idx) in [
+            (HostMsg::Stop, 5u8),
+            (HostMsg::ZeroAngle, 6),
+            (HostMsg::ZeroLength, 7),
+            (HostMsg::Acknowledge, 8),
+        ] {
+            assert_eq!(postcard::to_slice(&m, &mut buf).unwrap(), [idx], "{m:?}");
+        }
+        assert_eq!(
+            postcard::to_slice(&HostMsg::InhibitStart { on: true }, &mut buf).unwrap(),
+            [9, 1]
+        );
     }
 
     #[test]

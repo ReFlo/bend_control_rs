@@ -690,3 +690,14 @@ mod props {
         }
     }
 }
+
+#[test]
+fn start_error_texts_are_german() {
+    use std::string::ToString;
+    assert_eq!(StartError::StopActive.to_string(), "STOPP ist gedrückt");
+    assert_eq!(
+        StartError::Inhibited.to_string(),
+        "Einstellungen oder Dialog geöffnet"
+    );
+    assert_eq!(StartError::NotZeroed.to_string(), "Winkel nicht genullt");
+}

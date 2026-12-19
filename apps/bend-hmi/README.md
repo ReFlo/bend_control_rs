@@ -41,6 +41,13 @@ bend-control [--config PFAD] [--simulate | --backend gpio|mcu|sim]
   ("Anschlag"), keypad, four stop buttons, Start/Stop, message banner
   (result, rejected start, latched fault with "Quittieren"), status line.
 * `CCCCC` opens the settings page: zeroing, "Fertig", diagnosis panel.
+* Start inhibit: while the settings page or a zeroing dialog is open
+  (including a dialog that reopens by itself), the machine refuses every
+  start, also the hard-wired remote START (`Cmd::InhibitStart`, derived
+  from the page in `UiModel::start_inhibited`). Stop is never affected; a
+  running bend keeps running when the settings page is opened.
+* Length and angle always show the current value rounded to 0.1; a field
+  is redrawn only when its text changes.
 * `set_angle` and `stop_offset` (selected stop button) are saved like the
   Python version did (debounced, atomic). A stop position typed on the
   keypad changes the offset in memory only, as in Python.

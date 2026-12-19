@@ -18,6 +18,10 @@
 //!   backend allows.
 //! * Dropping a `Machine` (or calling [`Machine::shutdown`]) switches both
 //!   relays off.
+//! * While [`Cmd::InhibitStart`]`(true)` is in effect, every start (HMI
+//!   [`Cmd::Start`] and the remote START input) is refused with
+//!   [`StartError::Inhibited`]. The inhibit never affects [`Cmd::Stop`],
+//!   the remote STOP or a bend that is already running.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -45,6 +49,12 @@ pub enum Cmd {
     ZeroLength,
     /// Clear a latched fault.
     Acknowledge,
+    /// Start inhibit: `true` while the operator has the settings page, a
+    /// zeroing dialog or the fault page open, `false` on the main page.
+    /// While set, [`Cmd::Start`] and the remote START are refused with
+    /// [`StartError::Inhibited`]; STOP and a running bend are not affected.
+    /// Never rejected.
+    InhibitStart(bool),
 }
 
 /// Phase of the bend sequence, as shown to the operator.
@@ -105,6 +115,9 @@ pub struct Snapshot {
     pub remote_start: bool,
     /// Remote stop input active.
     pub remote_stop: bool,
+    /// Starts are inhibited ([`Cmd::InhibitStart`]); for `mcu` the state
+    /// the host requested.
+    pub start_inhibited: bool,
     /// Detected lost encoder edges (angle) since the last zeroing.
     pub lost_edges_angle: u32,
     /// Detected lost encoder edges (length) since the last zeroing.
