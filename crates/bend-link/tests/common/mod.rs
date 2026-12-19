@@ -184,6 +184,18 @@ fn send(w: &mut impl Write, m: &McuMsg) -> io::Result<()> {
     w.write_all(f)
 }
 
+/// Decrements `a` unless it is 0; whether it was decremented.
+fn take_one(a: &AtomicU32) -> bool {
+    let mut n = a.load(Ordering::SeqCst);
+    while n > 0 {
+        match a.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(v) => n = v,
+        }
+    }
+    false
+}
+
 fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
     let PipeEnd {
         mut reader,
@@ -244,12 +256,7 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
         let now_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         for m in msgs {
-            if m == HostMsg::Stop
-                && sh
-                    .drop_stops
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                    .is_ok()
-            {
+            if m == HostMsg::Stop && take_one(&sh.drop_stops) {
                 // Lost on the line: as if never sent.
                 dropped_stops += 1;
                 continue;
@@ -267,11 +274,7 @@ fn run(end: PipeEnd, cfg: FakeConfig, sh: &FakeShared) {
                 HostMsg::Heartbeat { .. } | HostMsg::SetTarget { .. } => {}
                 HostMsg::SetParams(lp) => {
                     set_params += 1;
-                    if sh
-                        .reject_params
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-                        .is_ok()
-                    {
+                    if take_one(&sh.reject_params) {
                         rejected_params += 1;
                         out.push(McuMsg::CommandRejected);
                     } else if seq.set_params(lp.seq) {
